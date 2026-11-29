@@ -1,0 +1,153 @@
+# =============================================================================
+# ResearchMind AI - Root .gitignore
+# Protects secrets, dependencies, build caches, uploaded PDFs, and local data.
+# =============================================================================
+
+# -----------------------------------------------------------------------------
+# 1. Secrets, Environment Variables & Credentials
+# -----------------------------------------------------------------------------
+.env
+.env.local
+.env.development
+.env.development.local
+.env.test
+.env.test.local
+.env.production
+.env.production.local
+.env.*
+**/.env
+**/.env.*
+
+# Keep safe template files tracked
+!.env.example
+!**/.env.example
+
+# Keys, certificates & credential files
+*.pem
+*.key
+*.p12
+*.pfx
+*.crt
+*.jks
+secrets/
+**/secrets/
+.secrets.*
+credentials.json
+*service-account*.json
+*firebase-adminsdk*.json
+
+# -----------------------------------------------------------------------------
+# 2. Frontend (Next.js / Node.js)
+# -----------------------------------------------------------------------------
+node_modules/
+**/node_modules/
+.next/
+**/.next/
+out/
+**/out/
+dist/
+**/dist/
+build/
+**/build/
+.turbo/
+.vercel/
+.eslintcache
+*.tsbuildinfo
+
+# Logs & diagnostics
+logs/
+*.log
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+.pnpm-store/
+
+# -----------------------------------------------------------------------------
+# 3. Backend (Python / FastAPI)
+# -----------------------------------------------------------------------------
+__pycache__/
+**/__pycache__/
+*.py[cod]
+*$py.class
+*.so
+
+# Virtual environments
+.venv/
+venv/
+ENV/
+env/
+**/.venv/
+**/venv/
+.Python
+
+# Packaging & build artifacts
+*.egg-info/
+.eggs/
+pip-wheel-metadata/
+
+# Test & linter caches / coverage
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.tox/
+.nox/
+.coverage
+.coverage.*
+htmlcov/
+coverage.xml
+*.cover
+
+# -----------------------------------------------------------------------------
+# 4. Private Research Data, Uploaded PDFs & Local Databases
+# -----------------------------------------------------------------------------
+# Local document store (parsed uploaded PDF chunks & metadata)
+python-backend/data/
+
+# Uploaded PDFs, manuscripts, and local uploads/temp directories
+*.pdf
+uploads/
+**/uploads/
+tmp/
+temp/
+**/tmp/
+**/temp/
+*.tmp
+
+# Local databases, vector stores & session dumps
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+*.faiss
+*.parquet
+*.jsonl
+
+# Supabase local CLI state (keep supabase/migrations/ tracked)
+supabase/.temp/
+supabase/.branches/
+
+# -----------------------------------------------------------------------------
+# 5. IDE, Editor & Operating System Files
+# -----------------------------------------------------------------------------
+.vscode/
+.idea/
+*.sublime-workspace
+*.sublime-project
+*.swp
+*.swo
+*~
+*.bak
+*.orig
+
+# macOS & Windows OS artifacts
+.DS_Store
+.AppleDouble
+.LSOverride
+Thumbs.db
+ehthumbs.db
+Desktop.ini
+desktop.ini
+$RECYCLE.BIN/

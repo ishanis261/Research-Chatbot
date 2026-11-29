@@ -1,0 +1,444 @@
+"""
+Chat Researcher Service for ResearchMind AI.
+Orchestrates:
+1. Natural-language intent & filter extraction (year, author, topic, related work)
+2. Selective multi-source scholarly retrieval via AcademicAggregator
+3. Grounded uploaded PDF chunk retrieval via DocumentStore
+4. Real AI synthesis via GeminiResearcherService (google-genai)
+"""
+
+import re
+from typing import Any, Dict, List, Optional
+
+from services.aggregator import AcademicAggregator
+from services.doc_store import DocumentStore, document_store as default_doc_store
+from services.gemini_researcher import (
+    GeminiResearcherService,
+    ResearchContext,
+)
+from services.models import Author, ChatCitation, ChatResponse, NormalizedPaper
+
+
+class DocumentNotFoundError(Exception):
+    """Raised when a caller requests a document_id that does not exist."""
+
+
+RETRIEVAL_CUE_PATTERNS = [
+    r"\b(?:find|search|look\s+up|list|show\s+me|give\s+me|recommend|retrieve)\s+(?:the\s+)?(?:recent|latest|top|best|key)?\s*(?:papers|studies|articles|publications|literature|research)\b",
+    r"\b(?:papers|studies|articles|publications)\s+(?:on|about|regarding|for|by|supporting|contradicting)\b",
+    r"\bwhat\s+does\s+(?:recent|current|latest)?\s*research\s+say\b",
+    r"\b(?:latest|recent)\s+(?:developments|advances|findings|studies|evidence|research)\b",
+    r"\b(?:compare|synthesize|review)\s+(?:recent\s+)?(?:studies|papers|literature)\b",
+    r"\bidentify\s+research\s+gaps\b",
+    r"\bresearch\s+gaps\s+(?:in|on|for)\b",
+    r"\bstudies\s+(?:supporting|showing|evaluating|comparing)\b",
+    r"\bclinical\s+trials?\s+(?:on|for|in)\b",
+    r"\bmeta-analysis\b",
+    r"\bsystematic\s+review\b",
+]
+
+CONCEPTUAL_EXCLUSION_PATTERNS = [
+    r"^(?:explain|define|describe|what\s+is|what\s+are|how\s+does|difference\s+between|what\s+is\s+the\s+difference\s+between)\b",
+    r"\bexplain\s+(?:this|that|it|the\s+concept)\s+simply\b",
+]
+
+
+class ChatResearcherService:
+    def __init__(
+        self,
+        aggregator: Optional[AcademicAggregator] = None,
+        ai_service: Optional[GeminiResearcherService] = None,
+        doc_store: Optional[DocumentStore] = None,
+    ):
+        self.aggregator = aggregator or AcademicAggregator()
+        self.ai_service = ai_service or GeminiResearcherService()
+        self.doc_store = doc_store or default_doc_store
+
+    def parse_intent_and_filters(self, prompt: str) -> Dict[str, Any]:
+        """
+        Extracts year, author, title/topic, and related paper cues from prompt.
+        """
+        text = prompt.strip()
+        filters: Dict[str, Any] = {
+            "query": text,
+            "year_from": None,
+            "year_to": None,
+            "author": None,
+            "related_to": None,
+            "is_related_query": False,
+        }
+
+        # 1. Detect Year Ranges: e.g. "between 2019 and 2024", "from 2020 to 2023", "2020-2024"
+        range_match = re.search(
+            r"\b(?:between|from)?\s*(\d{4})\s*(?:and|to|-)\s*(\d{4})\b",
+            text,
+            re.IGNORECASE,
+        )
+        if range_match:
+            y1 = int(range_match.group(1))
+            y2 = int(range_match.group(2))
+            filters["year_from"] = min(y1, y2)
+            filters["year_to"] = max(y1, y2)
+            text = re.sub(
+                r"\b(?:between|from)?\s*\d{4}\s*(?:and|to|-)\s*\d{4}\b",
+                "",
+                text,
+                flags=re.IGNORECASE,
+            )
+        else:
+            single_year_match = re.search(
+                r"\b(?:in|from|since|after|of|year)\s+(\d{4})\b",
+                text,
+                re.IGNORECASE,
+            )
+            if single_year_match:
+                y = int(single_year_match.group(1))
+                filters["year_from"] = y
+                filters["year_to"] = y
+                text = re.sub(
+                    r"\b(?:in|from|since|after|of|year)\s+\d{4}\b",
+                    "",
+                    text,
+                    flags=re.IGNORECASE,
+                )
+            else:
+                stand_alone_year = re.search(r"\b(19[7-9]\d|20[0-2]\d)\b", text)
+                if stand_alone_year:
+                    y = int(stand_alone_year.group(1))
+                    filters["year_from"] = y
+                    filters["year_to"] = y
+                    text = re.sub(r"\b(19[7-9]\d|20[0-2]\d)\b", "", text)
+
+        if re.search(r"\b(recent|latest|newest|current)\b", text, re.IGNORECASE):
+            if not filters["year_from"]:
+                filters["year_from"] = 2022
+                filters["year_to"] = 2026
+            text = re.sub(
+                r"\b(recent|latest|newest|current)\b", "", text, flags=re.IGNORECASE
+            )
+
+        # 2. Detect Author
+        author_match = re.search(
+            r"\b(?:written\s+by|papers\s+by|by\s+author|by)\s+([A-Z][a-z]+(?:\s+[A-Z][a-z]+)?)\b",
+            text,
+        )
+        if author_match:
+            author_candidate = author_match.group(1).strip()
+            stopwords = {
+                "ai",
+                "deep",
+                "machine",
+                "neural",
+                "nature",
+                "science",
+                "arxiv",
+                "transformers",
+            }
+            if author_candidate.lower() not in stopwords:
+                filters["author"] = author_candidate
+                text = re.sub(
+                    r"\b(?:written\s+by|papers\s+by|by\s+author|by)\s+"
+                    + re.escape(author_candidate)
+                    + r"\b",
+                    "",
+                    text,
+                )
+        else:
+            auth_explicit = re.search(
+                r"\bauthor:\s*([A-Za-z\s]+?)(?:$|\s+(?:in|from|about|on|with))",
+                text,
+                re.IGNORECASE,
+            )
+            if auth_explicit:
+                filters["author"] = auth_explicit.group(1).strip()
+                text = re.sub(
+                    r"\bauthor:\s*[A-Za-z\s]+?(?:$|\s+(?:in|from|about|on|with))",
+                    "",
+                    text,
+                    flags=re.IGNORECASE,
+                )
+
+        # 3. Detect "related to"
+        related_match = re.search(
+            r"\b(?:related\s+to|similar\s+to|citing)\s+[\"']?([^\"'\n\.,;]+?)[\"']?(?:$|\s+(?:in|from|by))",
+            text,
+            re.IGNORECASE,
+        )
+        if related_match:
+            filters["related_to"] = related_match.group(1).strip()
+            filters["is_related_query"] = True
+
+        # 4. Clean query
+        cleaned = text.strip()
+        prefixes_to_strip = [
+            r"^(?:can\s+you\s+)?(?:please\s+)?(?:give\s+me|find|show\s+me|search|look\s+up|what\s+are\s+some|get\s+me|list)\s+(?:the\s+)?(?:best\s+)?(?:papers|research|articles|studies|publications)?\s*(?:on|about|regarding|for)?\s*",
+            r"^(?:papers|articles|studies)\s+(?:on|about|for)?\s*",
+            r"^(?:i\s+want\s+to\s+see|i\s+need|looking\s+for)\s+(?:papers|articles|research)?\s*(?:on|about)?\s*",
+        ]
+        for p in prefixes_to_strip:
+            cleaned = re.sub(p, "", cleaned, flags=re.IGNORECASE).strip()
+
+        if not cleaned and filters["author"]:
+            cleaned = filters["author"]
+        elif not cleaned and filters["related_to"]:
+            cleaned = filters["related_to"]
+        elif not cleaned:
+            cleaned = prompt.strip()
+
+        search_query = cleaned
+        if filters["author"] and filters["author"].lower() not in search_query.lower():
+            search_query = f"{search_query} {filters['author']}"
+
+        filters["clean_query"] = search_query
+        return filters
+
+    def should_retrieve_literature(
+        self, message: str, filters: Dict[str, Any]
+    ) -> bool:
+        """
+        Determines whether the prompt requires live academic paper retrieval
+        versus general conceptual/methodological AI assistance.
+        """
+        if (
+            filters.get("year_from")
+            or filters.get("year_to")
+            or filters.get("author")
+            or filters.get("is_related_query")
+        ):
+            return True
+
+        q_lower = message.strip().lower()
+        for pattern in RETRIEVAL_CUE_PATTERNS:
+            if re.search(pattern, q_lower):
+                return True
+
+        # If it clearly looks like a conceptual explanation without literature cues, skip API search
+        for pattern in CONCEPTUAL_EXCLUSION_PATTERNS:
+            if re.search(pattern, q_lower):
+                return False
+
+        return False
+
+    def _build_paper_citations_and_sources(
+        self, papers: List[NormalizedPaper]
+    ) -> tuple[List[ChatCitation], List[Dict[str, Any]]]:
+        citations: List[ChatCitation] = []
+        sources: List[Dict[str, Any]] = []
+
+        for idx, p in enumerate(papers[:5]):
+            author_names = ", ".join(a.name for a in p.authors[:2])
+            if len(p.authors) > 2:
+                author_names += " et al."
+
+            citations.append(
+                ChatCitation(
+                    id=f"cite-{idx + 1}",
+                    doi=p.doi,
+                    source_title=f"{p.title} ({author_names or 'Authors n.d.'}, {p.publication_year or 'n.d.'})",
+                    authors=author_names or None,
+                    year=p.publication_year,
+                    exact_quote=(
+                        p.abstract[:180].rstrip() + "..."
+                        if p.abstract
+                        else f"Publication indexed in {p.source}."
+                    ),
+                    verification_status="verified_doi" if p.doi else "verified_openalex",
+                )
+            )
+            sources.append(
+                {
+                    "type": "scholarly_paper",
+                    "id": p.id,
+                    "title": p.title,
+                    "authors": [a.name for a in p.authors],
+                    "publication_year": p.publication_year,
+                    "doi": p.doi,
+                    "source": p.source,
+                    "abstract": p.abstract,
+                    "url": p.url,
+                    "open_access_pdf": p.open_access_pdf,
+                    "is_peer_reviewed": p.is_peer_reviewed,
+                }
+            )
+
+        return citations, sources
+
+    async def handle_chat_message(
+        self,
+        message: str,
+        domain: str = "computer_science_ai",
+        document_id: Optional[str] = None,
+        history: Optional[List[Dict[str, str]]] = None,
+        workspace_id: Optional[str] = None,
+        workspace_title: Optional[str] = None,
+    ) -> ChatResponse:
+        """
+        Coordinates research inquiry:
+        1. If document_id is explicitly selected, retrieves relevant PDF chunks and grounds Gemini in them.
+        2. Otherwise, checks whether scholarly retrieval is warranted; if so, fetches deduplicated papers via AcademicAggregator.
+        3. Generates the final academic answer via GeminiResearcherService.
+        """
+        clean_history = history or []
+
+        # --- Branch 1: Selected Uploaded PDF Document ---
+        if document_id and document_id.strip():
+            doc_ctx = self.doc_store.get_relevant_context(
+                doc_id=document_id.strip(),
+                query=message,
+                top_k=5,
+                max_total_chars=6000,
+            )
+            if not doc_ctx:
+                raise DocumentNotFoundError(
+                    f"Uploaded document '{document_id}' was not found."
+                )
+
+            target_doc = doc_ctx["document"]
+            doc_title = doc_ctx["document_title"]
+            chunks = doc_ctx["chunks"]
+            raw_citations = doc_ctx["citations"]
+
+            citations = [
+                ChatCitation(
+                    id=c["id"],
+                    source_title=c["source_title"],
+                    page_number=c.get("page_number"),
+                    section_name=c.get("section_name"),
+                    exact_quote=c.get("exact_quote"),
+                    verification_status=c.get("verification_status", "verified_chunk"),
+                )
+                for c in raw_citations
+            ]
+
+            sources = [
+                {
+                    "type": "uploaded_pdf",
+                    "document_id": target_doc["id"],
+                    "document_name": target_doc.get("filename"),
+                    "document_title": doc_title,
+                    "page_number": c.get("page_number"),
+                    "section": c.get("section_name"),
+                    "excerpt": c.get("exact_quote"),
+                }
+                for c in raw_citations
+            ]
+
+            doc_paper = NormalizedPaper(
+                id=target_doc["id"],
+                title=doc_title,
+                authors=[Author(name=target_doc.get("author", "Researcher"))],
+                publication_year=None,
+                journal="Uploaded Research Workspace Document",
+                abstract=(target_doc.get("executive_summary") or "")[:300] or None,
+                has_abstract=bool(target_doc.get("executive_summary")),
+                citation_count=None,
+                is_open_access=True,
+                source="UploadedDoc",
+                domain=target_doc.get("domain", domain),
+                is_peer_reviewed=None,
+                verification_status="verified_chunk",
+                url=None,
+            )
+
+            filters_detected: Dict[str, Any] = {
+                "document_mode": True,
+                "document_id": target_doc["id"],
+                "document_title": doc_title,
+                "pages_referenced": doc_ctx["pages_referenced"],
+            }
+
+            ai_ctx = ResearchContext(
+                question=message,
+                domain=target_doc.get("domain") or domain,
+                history=clean_history,
+                document=target_doc,
+                document_chunks=chunks,
+                workspace_id=workspace_id,
+                workspace_title=workspace_title,
+                retrieval_mode="pdf_document",
+                filters_detected=filters_detected,
+            )
+            synthesis = await self.ai_service.generate_research_response(ai_ctx)
+
+            return ChatResponse(
+                reply=synthesis.reply,
+                papers=[doc_paper],
+                citations=citations,
+                sources=sources,
+                followups=synthesis.followups,
+                has_medical_content=synthesis.has_medical_content,
+                is_suggestion=synthesis.is_suggestion,
+                retrieval_mode="pdf_document",
+                model_used=synthesis.model_used,
+                filters_detected=filters_detected,
+            )
+
+        # --- Branch 2: Literature Retrieval vs. General Academic Assistance ---
+        filters = self.parse_intent_and_filters(message)
+        needs_retrieval = self.should_retrieve_literature(message, filters)
+
+        papers: List[NormalizedPaper] = []
+        sources_contacted: List[str] = []
+        source_errors: Dict[str, str] = {}
+        retrieval_mode = "general_knowledge"
+
+        if needs_retrieval:
+            clean_query = filters["clean_query"]
+            search_res = await self.aggregator.search(
+                query=clean_query,
+                domain=domain,
+                year_from=filters["year_from"],
+                year_to=filters["year_to"],
+                limit=5,
+                sort_by="relevance",
+            )
+            papers = search_res.results[:5]
+            sources_contacted = search_res.sources_contacted
+            source_errors = search_res.source_errors
+
+            if not papers and (filters["year_from"] or filters["author"]):
+                broader_query = (
+                    clean_query.split()[0] if clean_query.split() else message.strip()
+                )
+                fallback_res = await self.aggregator.search(
+                    query=broader_query,
+                    domain=domain,
+                    limit=5,
+                    sort_by="relevance",
+                )
+                papers = fallback_res.results[:5]
+                if not sources_contacted:
+                    sources_contacted = fallback_res.sources_contacted
+
+            retrieval_mode = (
+                "literature_search" if papers else "literature_search_empty"
+            )
+
+        citations, sources = self._build_paper_citations_and_sources(papers)
+
+        ai_ctx = ResearchContext(
+            question=message,
+            domain=domain,
+            history=clean_history,
+            papers=papers,
+            workspace_id=workspace_id,
+            workspace_title=workspace_title,
+            retrieval_mode=retrieval_mode,
+            filters_detected=filters,
+            sources_contacted=sources_contacted,
+            source_errors=source_errors,
+        )
+        synthesis = await self.ai_service.generate_research_response(ai_ctx)
+
+        return ChatResponse(
+            reply=synthesis.reply,
+            papers=papers[:4],
+            citations=citations,
+            sources=sources,
+            followups=synthesis.followups,
+            has_medical_content=synthesis.has_medical_content,
+            is_suggestion=synthesis.is_suggestion,
+            retrieval_mode=retrieval_mode,
+            model_used=synthesis.model_used,
+            filters_detected=filters,
+        )
