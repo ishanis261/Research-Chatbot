@@ -2,6 +2,7 @@
 
 import React, { useState } from 'react';
 import { VerifiedCitation } from '@/lib/types';
+import { buildSafeDoiUrl } from '@/lib/url-safety';
 import { CheckCircle2, ExternalLink, ChevronDown, ChevronUp, Quote } from 'lucide-react';
 
 interface VerifiedCitationPillProps {
@@ -11,11 +12,7 @@ interface VerifiedCitationPillProps {
 export const VerifiedCitationPill: React.FC<VerifiedCitationPillProps> = ({ citation }) => {
   const [isExpanded, setIsExpanded] = useState(false);
 
-  const doiUrl = citation.doi
-    ? citation.doi.startsWith('http')
-      ? citation.doi
-      : `https://doi.org/${citation.doi}`
-    : null;
+  const doiUrl = buildSafeDoiUrl(citation.doi);
 
   return (
     <div className="inline-block my-0.5 mr-1.5 align-middle">

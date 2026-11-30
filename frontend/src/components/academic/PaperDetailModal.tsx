@@ -7,6 +7,12 @@ import { Modal } from '@/components/ui/Modal';
 import { Button } from '@/components/ui/Button';
 import { formatNumber, generateBibTeX } from '@/lib/utils';
 import {
+  buildSafeArxivUrl,
+  buildSafeDoiUrl,
+  buildSafePubmedUrl,
+  sanitizeExternalUrl,
+} from '@/lib/url-safety';
+import {
   X,
   ExternalLink,
   FileText,
@@ -49,11 +55,11 @@ export const PaperDetailModal: React.FC<PaperDetailModalProps> = ({
     if (onToggleSave) onToggleSave(paper.id);
   };
 
-  const doiUrl = paper.doi
-    ? paper.doi.startsWith('http')
-      ? paper.doi
-      : `https://doi.org/${paper.doi}`
-    : null;
+  const doiUrl = buildSafeDoiUrl(paper.doi);
+  const safePdfUrl = sanitizeExternalUrl(paper.open_access_pdf, { allowHttp: true });
+  const safeArxivUrl = buildSafeArxivUrl(paper.arxiv_id);
+  const safePubmedUrl = buildSafePubmedUrl(paper.pubmed_id);
+  const safePaperUrl = sanitizeExternalUrl(paper.url, { allowHttp: true });
 
   return (
     <Modal isOpen={Boolean(paper)} onClose={onClose} maxWidthClass="max-w-3xl">
@@ -259,9 +265,20 @@ export const PaperDetailModal: React.FC<PaperDetailModalProps> = ({
               <ExternalLink className="w-3.5 h-3.5" />
             </a>
           )}
-          {paper.arxiv_id && (
+          {!doiUrl && safePaperUrl && (
             <a
-              href={`https://arxiv.org/abs/${paper.arxiv_id}`}
+              href={safePaperUrl}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="inline-flex items-center gap-1 text-accent hover:text-accent-hover font-medium hover:underline"
+            >
+              View Source
+              <ExternalLink className="w-3.5 h-3.5" />
+            </a>
+          )}
+          {safeArxivUrl && paper.arxiv_id && (
+            <a
+              href={safeArxivUrl}
               target="_blank"
               rel="noopener noreferrer"
               className="inline-flex items-center gap-1 text-ink-secondary hover:text-ink-primary font-mono text-[11px] hover:underline"
@@ -270,9 +287,9 @@ export const PaperDetailModal: React.FC<PaperDetailModalProps> = ({
               <ExternalLink className="w-3 h-3" />
             </a>
           )}
-          {paper.pubmed_id && (
+          {safePubmedUrl && paper.pubmed_id && (
             <a
-              href={`https://pubmed.ncbi.nlm.nih.gov/${paper.pubmed_id}/`}
+              href={safePubmedUrl}
               target="_blank"
               rel="noopener noreferrer"
               className="inline-flex items-center gap-1 text-ink-secondary hover:text-ink-primary font-mono text-[11px] hover:underline"
@@ -284,9 +301,9 @@ export const PaperDetailModal: React.FC<PaperDetailModalProps> = ({
         </div>
 
         <div className="flex items-center gap-2">
-          {paper.open_access_pdf && (
+          {safePdfUrl && (
             <a
-              href={paper.open_access_pdf}
+              href={safePdfUrl}
               target="_blank"
               rel="noopener noreferrer"
               className="inline-flex items-center gap-1.5 h-8 px-3 rounded-lg bg-status-success hover:bg-green-700 text-white text-xs font-medium transition-colors"

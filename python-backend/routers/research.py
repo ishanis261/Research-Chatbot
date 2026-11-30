@@ -5,13 +5,18 @@ Crossref DOI verification, scholarly sources discovery, and conversational
 academic research assistant with real-time paper retrieval.
 """
 
-from fastapi import APIRouter, Query, HTTPException, Path, Body
+import logging
+from fastapi import APIRouter, Query, HTTPException, Path, Body, Depends
 from typing import Optional, List, Dict, Any
 from services.models import SearchResponse, NormalizedPaper, SourceInfo, ChatRequest, ChatResponse
 from services.aggregator import AcademicAggregator
 from services.crossref_client import CrossrefClient
 from services.chat_researcher import ChatResearcherService, DocumentNotFoundError
 from services.gemini_researcher import GeminiServiceError
+from services.rate_limiter import rate_limit_dependency
+from services.security import log_sanitized_error
+
+logger = logging.getLogger("researchmind.research_router")
 
 router = APIRouter(prefix="/api/research", tags=["Academic Research Engine"])
 aggregator = AcademicAggregator()
@@ -29,7 +34,8 @@ async def search_academic_papers(
     open_access_only: bool = Query(False, description="Filter only open access full-text papers"),
     page: int = Query(1, ge=1, description="Page number for pagination"),
     limit: int = Query(15, ge=1, le=50, description="Number of results per page"),
-    sort_by: str = Query("relevance", description="Sorting criteria: relevance, citations, year")
+    sort_by: str = Query("relevance", description="Sorting criteria: relevance, citations, year"),
+    _: None = Depends(rate_limit_dependency("search")),
 ):
     """
     Multi-source scholarly discovery across OpenAlex, arXiv, PubMed, and Semantic Scholar.
@@ -38,23 +44,31 @@ async def search_academic_papers(
     if year_from and year_to and year_from > year_to:
         raise HTTPException(status_code=400, detail="year_from cannot be greater than year_to.")
 
-    response = await aggregator.search(
-        query=q,
-        domain=domain,
-        year_from=year_from,
-        year_to=year_to,
-        source=source,
-        open_access_only=open_access_only,
-        page=page,
-        limit=limit,
-        sort_by=sort_by
-    )
-    return response
+    try:
+        response = await aggregator.search(
+            query=q,
+            domain=domain,
+            year_from=year_from,
+            year_to=year_to,
+            source=source,
+            open_access_only=open_access_only,
+            page=page,
+            limit=limit,
+            sort_by=sort_by
+        )
+        return response
+    except Exception as exc:
+        log_sanitized_error(logger, "Academic search failed", exc, level=logging.ERROR)
+        raise HTTPException(
+            status_code=502,
+            detail="Academic search is temporarily unavailable. Please try again later.",
+        )
 
 
 @router.post("/chat", response_model=ChatResponse)
 async def chat_research_assistant(
-    request: ChatRequest = Body(...)
+    request: ChatRequest = Body(...),
+    _: None = Depends(rate_limit_dependency("chat")),
 ):
     """
     Conversational Research Assistant powered by Gemini:
@@ -74,48 +88,66 @@ async def chat_research_assistant(
             workspace_title=request.workspace_title,
         )
         return response
-    except DocumentNotFoundError as exc:
-        raise HTTPException(status_code=404, detail=str(exc))
+    except DocumentNotFoundError:
+        raise HTTPException(status_code=404, detail="Selected document was not found.")
     except GeminiServiceError as exc:
         raise HTTPException(status_code=exc.status_code, detail=str(exc))
+    except Exception as exc:
+        log_sanitized_error(logger, "Unexpected error in /api/research/chat", exc, level=logging.ERROR)
+        raise HTTPException(
+            status_code=500,
+            detail="Unable to complete chat request due to an internal error.",
+        )
 
 
 @router.get("/paper/{paper_id}", response_model=NormalizedPaper)
 async def get_paper_details(
-    paper_id: str = Path(..., description="Unique paper ID (e.g. openalex:W..., arxiv:1706.03762, pubmed:33378609)")
+    paper_id: str = Path(..., description="Unique paper ID (e.g. openalex:W..., arxiv:1706.03762, pubmed:33378609)"),
+    _: None = Depends(rate_limit_dependency("search")),
 ):
     """
     Retrieves full scholarly metadata for a specific paper.
     """
     clean_id = paper_id.strip()
-    if clean_id.startswith("openalex:"):
-        openalex_id = clean_id.replace("openalex:", "")
-        paper = await aggregator.openalex.get_by_id(openalex_id)
-        if paper:
-            return paper
-    elif clean_id.startswith("crossref:") or clean_id.startswith("doi:"):
-        doi = clean_id.replace("crossref:", "").replace("doi:", "")
-        paper = await crossref_client.get_by_doi(doi)
-        if paper:
-            return paper
-    elif clean_id.startswith("semanticscholar:"):
-        s2_id = clean_id.replace("semanticscholar:", "")
-        paper = await aggregator.semantic_scholar.get_by_id(s2_id)
-        if paper:
-            return paper
+    try:
+        if clean_id.startswith("openalex:"):
+            openalex_id = clean_id.replace("openalex:", "")
+            paper = await aggregator.openalex.get_by_id(openalex_id)
+            if paper:
+                return paper
+        elif clean_id.startswith("crossref:") or clean_id.startswith("doi:"):
+            doi = clean_id.replace("crossref:", "").replace("doi:", "")
+            paper = await crossref_client.get_by_doi(doi)
+            if paper:
+                return paper
+        elif clean_id.startswith("semanticscholar:"):
+            s2_id = clean_id.replace("semanticscholar:", "")
+            paper = await aggregator.semantic_scholar.get_by_id(s2_id)
+            if paper:
+                return paper
+    except Exception as exc:
+        log_sanitized_error(logger, "Paper detail lookup failed", exc, level=logging.WARNING)
+        raise HTTPException(status_code=502, detail="Unable to retrieve paper metadata from provider.")
 
-    raise HTTPException(status_code=404, detail=f"Paper with ID '{paper_id}' not found.")
+    raise HTTPException(status_code=404, detail=f"Paper with ID '{clean_id}' not found.")
 
 
 @router.get("/verify-doi")
 async def verify_doi_authenticity(
-    doi: str = Query(..., description="Digital Object Identifier (DOI) to verify")
+    doi: str = Query(..., description="Digital Object Identifier (DOI) to verify"),
+    _: None = Depends(rate_limit_dependency("verify")),
 ) -> Dict[str, Any]:
     """
     Anti-Hallucination Gate:
     Verifies a DOI directly against the official Crossref registry.
     """
-    return await crossref_client.verify_doi(doi)
+    if not doi.strip():
+        raise HTTPException(status_code=400, detail="DOI parameter cannot be empty.")
+    try:
+        return await crossref_client.verify_doi(doi)
+    except Exception as exc:
+        log_sanitized_error(logger, "DOI verification endpoint error", exc, level=logging.WARNING)
+        raise HTTPException(status_code=502, detail="DOI verification service is temporarily unavailable.")
 
 
 @router.get("/sources", response_model=List[SourceInfo])

@@ -95,4 +95,7 @@ class ChatResponse(BaseModel):
     is_suggestion: bool = False
     retrieval_mode: Optional[str] = None
     model_used: Optional[str] = None
+    finish_reason: Optional[str] = None
+    is_complete: bool = True
+    continuation_count: int = 0
     filters_detected: Dict[str, Any] = Field(default_factory=dict)

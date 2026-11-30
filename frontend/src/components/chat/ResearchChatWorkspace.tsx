@@ -102,8 +102,13 @@ export const ResearchChatWorkspace: React.FC<ResearchChatWorkspaceProps> = ({
     retryQuery: string;
   } | null>(null);
 
+  const messagesContainerRef = useRef<HTMLDivElement>(null);
+  const latestMessageRef = useRef<HTMLDivElement>(null);
   const messagesEndRef = useRef<HTMLDivElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const isUserScrolledUpRef = useRef(false);
+  const prevSessionIdRef = useRef<string>('');
+  const prevMessageCountRef = useRef<number>(0);
 
   const syncFromStorage = useCallback((docOverride?: string | null) => {
     let loaded = loadChatSessions();
@@ -173,11 +178,48 @@ export const ResearchChatWorkspace: React.FC<ResearchChatWorkspaceProps> = ({
   const activeMeta =
     RESEARCH_DOMAINS[activeDomain] || RESEARCH_DOMAINS.computer_science_ai;
 
-  // Auto-scroll to newest message
+  // Auto-scroll to newest message without fighting manual upward scrolling through long answers
+  const handleFeedScroll = () => {
+    const el = messagesContainerRef.current;
+    if (!el) return;
+    const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+    isUserScrolledUpRef.current = distanceFromBottom > 120;
+  };
+
   useEffect(() => {
     if (!hydrated) return;
+
+    const sessionChanged = prevSessionIdRef.current !== activeSessionId;
+    const prevCount = prevMessageCountRef.current;
+    const countIncreased = messages.length > prevCount;
+
+    prevSessionIdRef.current = activeSessionId;
+    prevMessageCountRef.current = messages.length;
+
+    if (sessionChanged) {
+      isUserScrolledUpRef.current = false;
+      messagesEndRef.current?.scrollIntoView({ behavior: 'auto' });
+      return;
+    }
+
+    if (isUserScrolledUpRef.current) {
+      return;
+    }
+
+    if (countIncreased && messages.length > 0) {
+      const latestMsg = messages[messages.length - 1];
+      if (latestMsg.sender === 'assistant' && latestMessageRef.current && messagesContainerRef.current) {
+        const bubbleHeight = latestMessageRef.current.offsetHeight;
+        const viewportHeight = messagesContainerRef.current.clientHeight;
+        if (bubbleHeight > viewportHeight * 0.65) {
+          latestMessageRef.current.scrollIntoView({ behavior: 'smooth', block: 'start' });
+          return;
+        }
+      }
+    }
+
     messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
-  }, [messages.length, isLoading, chatError, activeSessionId, hydrated]);
+  }, [messages, isLoading, chatError, activeSessionId, hydrated]);
 
   // Auto-grow textarea with multiline input
   useEffect(() => {
@@ -294,10 +336,12 @@ export const ResearchChatWorkspace: React.FC<ResearchChatWorkspaceProps> = ({
             }
           : s
       );
+      isUserScrolledUpRef.current = false;
       persistSessions(workingSessions, activeSession.id);
       if (!customQuery) setInputValue('');
     }
 
+    isUserScrolledUpRef.current = false;
     setIsLoading(true);
 
     try {
@@ -326,6 +370,9 @@ export const ResearchChatWorkspace: React.FC<ResearchChatWorkspaceProps> = ({
         followups: data.followups || [],
         retrieval_mode: data.retrieval_mode || null,
         model_used: data.model_used || null,
+        finish_reason: data.finish_reason ?? null,
+        is_complete: data.is_complete ?? true,
+        continuation_count: data.continuation_count ?? 0,
         document_id: selectedDocId !== 'all' ? selectedDocId : null,
         document_title: activeDoc
           ? activeDoc.inferred_title || activeDoc.title || activeDoc.filename
@@ -443,7 +490,7 @@ export const ResearchChatWorkspace: React.FC<ResearchChatWorkspaceProps> = ({
       )}
 
       {/* Main Conversation Column */}
-      <div className="flex-1 flex flex-col min-w-0 h-full relative">
+      <div className="flex-1 flex flex-col min-w-0 min-h-0 h-full relative">
         {/* Header */}
         <header className="bg-surface border-b border-border px-3.5 sm:px-5 py-2.5 shrink-0">
           <div className="flex items-center justify-between gap-2">
@@ -680,7 +727,9 @@ export const ResearchChatWorkspace: React.FC<ResearchChatWorkspaceProps> = ({
 
         {/* Messages Feed (WhatsApp-style Left/Right Bubbles) */}
         <div
-          className={`flex-1 overflow-y-auto px-3.5 sm:px-5 py-4 space-y-4 ${
+          ref={messagesContainerRef}
+          onScroll={handleFeedScroll}
+          className={`flex-1 min-h-0 overflow-y-auto px-3.5 sm:px-5 py-4 space-y-4 ${
             isWidget ? 'text-xs' : ''
           }`}
         >
@@ -731,12 +780,14 @@ export const ResearchChatWorkspace: React.FC<ResearchChatWorkspaceProps> = ({
                 </div>
               </div>
             ) : (
-              messages.map((msg) => {
+              messages.map((msg, msgIdx) => {
                 const isUser = msg.sender === 'user';
+                const isLatestMessage = msgIdx === messages.length - 1;
 
                 return (
                   <div
                     key={msg.id}
+                    ref={isLatestMessage ? latestMessageRef : undefined}
                     className={`flex items-end gap-2 transition-opacity duration-200 ${
                       isUser ? 'justify-end' : 'justify-start'
                     }`}
@@ -768,7 +819,7 @@ export const ResearchChatWorkspace: React.FC<ResearchChatWorkspaceProps> = ({
 
                       {/* Bubble */}
                       <div
-                        className={`px-3.5 py-2.5 shadow-subtle border ${
+                        className={`max-w-full min-w-0 px-3.5 py-2.5 shadow-subtle border ${
                           isUser
                             ? 'bg-accent text-white border-accent rounded-2xl rounded-br-sm'
                             : 'bg-surface text-ink-primary border-border rounded-2xl rounded-bl-sm space-y-2.5'
@@ -823,6 +874,27 @@ export const ResearchChatWorkspace: React.FC<ResearchChatWorkspaceProps> = ({
                           )}
 
                         <MarkdownRenderer content={msg.content} invert={isUser} />
+
+                        {!isUser && msg.is_complete === false && (
+                          <div className="p-2 rounded-lg border border-amber-300 bg-amber-50/80 text-[11px] text-amber-900 flex items-center justify-between gap-2 flex-wrap">
+                            <span>
+                              Response ended early
+                              {msg.finish_reason ? ` (${msg.finish_reason})` : ''}.
+                            </span>
+                            <button
+                              type="button"
+                              disabled={isLoading}
+                              onClick={() =>
+                                handleSendMessage(
+                                  'Please continue seamlessly from where your previous response stopped without repeating earlier parts.'
+                                )
+                              }
+                              className="font-semibold text-accent hover:text-accent-hover underline underline-offset-2 disabled:opacity-50"
+                            >
+                              Continue response
+                            </button>
+                          </div>
+                        )}
 
                         {!isUser && msg.papers && msg.papers.length > 0 && (
                           <div className="pt-2 space-y-2 border-t border-border">

@@ -80,6 +80,9 @@ export interface ChatMessage {
   followups?: string[];
   retrieval_mode?: string | null;
   model_used?: string | null;
+  finish_reason?: string | null;
+  is_complete?: boolean;
+  continuation_count?: number;
   document_id?: string | null;
   document_title?: string | null;
   workspace_id?: string | null;

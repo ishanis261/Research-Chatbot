@@ -1,44 +1,191 @@
-from fastapi import APIRouter, UploadFile, File, Form, HTTPException, Path, Body
-from typing import Dict, Any, List, Optional
-from services.pdf_parser import AcademicPDFParser
+"""
+Hardened PDF Upload, Structural Parsing & Document Q&A Router for ResearchMind AI.
+Enforces upload size streaming caps, magic-byte validation, page limits,
+filename sanitization, parser timeouts, rate limits, and safe error responses.
+"""
+
+import asyncio
+import logging
+import os
+import re
+import uuid
+from typing import Any, Dict, List, Optional
+
+from fastapi import APIRouter, Body, Depends, File, Form, HTTPException, Path, UploadFile
+
 from services.doc_store import document_store
+from services.pdf_parser import AcademicPDFParser, PDFSecurityError
+from services.rate_limiter import rate_limit_dependency
+from services.security import (
+    is_valid_pdf_signature,
+    log_sanitized_error,
+    sanitize_upload_filename,
+)
+
+logger = logging.getLogger("researchmind.pdf")
 
 router = APIRouter(prefix="/pdf", tags=["PDF Analysis & Document Store"])
 parser = AcademicPDFParser()
+
+DEFAULT_MAX_PDF_UPLOAD_MB = 20
+DEFAULT_PDF_PARSE_TIMEOUT_SECONDS = 30.0
+READ_CHUNK_SIZE = 65536  # 64 KiB streaming chunks
+ALLOWED_PDF_CONTENT_TYPES = {
+    "",
+    "application/pdf",
+    "application/x-pdf",
+    "application/octet-stream",
+    "binary/octet-stream",
+}
+ALLOWED_DOMAINS = {
+    "engineering",
+    "medical_healthcare",
+    "biotechnology",
+    "computer_science_ai",
+    "agriculture",
+    "science_environment",
+    "social_sciences_humanities",
+}
+
+
+def get_max_pdf_upload_bytes() -> int:
+    raw = os.getenv("MAX_PDF_UPLOAD_MB", "").strip()
+    if not raw:
+        mb = DEFAULT_MAX_PDF_UPLOAD_MB
+    else:
+        try:
+            mb = max(1, min(int(raw), 100))
+        except ValueError:
+            mb = DEFAULT_MAX_PDF_UPLOAD_MB
+    return mb * 1024 * 1024
+
+
+def get_pdf_parse_timeout() -> float:
+    raw = os.getenv("PDF_PARSE_TIMEOUT_SECONDS", "").strip()
+    if not raw:
+        return DEFAULT_PDF_PARSE_TIMEOUT_SECONDS
+    try:
+        return max(5.0, min(float(raw), 120.0))
+    except ValueError:
+        return DEFAULT_PDF_PARSE_TIMEOUT_SECONDS
+
+
+async def _read_upload_bounded(file: UploadFile, max_bytes: int) -> bytes:
+    """
+    Reads an uploaded file in fixed-size chunks, validating the %PDF signature early
+    and aborting immediately with HTTP 413 if total size exceeds max_bytes.
+    """
+    chunks: List[bytes] = []
+    total_read = 0
+    signature_checked = False
+
+    while True:
+        chunk = await file.read(READ_CHUNK_SIZE)
+        if not chunk:
+            break
+
+        total_read += len(chunk)
+        if total_read > max_bytes:
+            max_mb = max_bytes / (1024 * 1024)
+            raise HTTPException(
+                status_code=413,
+                detail=f"Uploaded PDF exceeds the maximum allowed file size of {max_mb:.0f} MB.",
+            )
+
+        chunks.append(chunk)
+        if not signature_checked and total_read >= 16:
+            head = b"".join(chunks)[:1024]
+            if not is_valid_pdf_signature(head):
+                raise HTTPException(
+                    status_code=400,
+                    detail="Invalid file content. Uploaded file does not have a valid PDF signature.",
+                )
+            signature_checked = True
+
+    if total_read == 0:
+        raise HTTPException(status_code=400, detail="Uploaded file is empty.")
+
+    content = b"".join(chunks)
+    if not is_valid_pdf_signature(content):
+        raise HTTPException(
+            status_code=400,
+            detail="Invalid file content. Uploaded file does not have a valid PDF signature.",
+        )
+    return content
 
 
 @router.post("/parse")
 async def parse_academic_pdf(
     file: UploadFile = File(...),
     workspace_id: Optional[str] = Form(None),
-    domain: Optional[str] = Form(None)
+    domain: Optional[str] = Form(None),
+    _: None = Depends(rate_limit_dependency("pdf_upload")),
 ) -> Dict[str, Any]:
     """
-    Parses an uploaded academic PDF into sections, metadata,
-    traceable chunks with page numbers, executive summaries,
-    key methodologies, findings, and suggested questions.
-    Persists the indexed document to the local document store.
+    Validates, parses, and indexes an uploaded academic PDF safely using PyMuPDF.
     """
-    if not file.filename.lower().endswith(".pdf"):
-        raise HTTPException(status_code=400, detail="Only PDF files are supported.")
+    raw_filename = (file.filename or "").strip()
+    if not raw_filename.lower().endswith(".pdf"):
+        raise HTTPException(status_code=400, detail="Only PDF files (.pdf) are supported.")
 
-    content = await file.read()
-    if len(content) == 0:
-        raise HTTPException(status_code=400, detail="Uploaded file is empty.")
+    declared_type = (file.content_type or "").split(";")[0].strip().lower()
+    if declared_type and declared_type not in ALLOWED_PDF_CONTENT_TYPES:
+        raise HTTPException(
+            status_code=400,
+            detail="Unsupported media type. Please upload a valid PDF document.",
+        )
+
+    safe_filename = sanitize_upload_filename(raw_filename)
+    max_bytes = get_max_pdf_upload_bytes()
 
     try:
-        parsed_result = parser.parse_pdf_bytes(content)
-        parsed_result["filename"] = file.filename
-        parsed_result["size_bytes"] = len(content)
-        parsed_result["domain"] = domain or "medical_healthcare"
-        parsed_result["workspace_id"] = workspace_id or "ws-med-01"
-        parsed_result["is_private"] = True
+        content = await _read_upload_bounded(file, max_bytes=max_bytes)
+    finally:
+        await file.close()
 
-        # Save to persistent document catalog
+    parse_timeout = get_pdf_parse_timeout()
+    try:
+        parsed_result = await asyncio.wait_for(
+            asyncio.to_thread(parser.parse_pdf_bytes, content),
+            timeout=parse_timeout,
+        )
+    except PDFSecurityError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.detail)
+    except asyncio.TimeoutError:
+        logger.warning("PDF parsing timed out after %.1fs (filename=%s)", parse_timeout, safe_filename)
+        raise HTTPException(
+            status_code=504,
+            detail="PDF processing timed out because the document is too complex. Please try a smaller file.",
+        )
+    except Exception as exc:
+        log_sanitized_error(logger, f"Unexpected error parsing PDF '{safe_filename}'", exc, level=logging.ERROR)
+        raise HTTPException(
+            status_code=500,
+            detail="Unable to process the uploaded PDF document. Please verify the file and try again.",
+        )
+
+    clean_domain = (domain or "").strip()
+    if clean_domain not in ALLOWED_DOMAINS:
+        clean_domain = "medical_healthcare"
+
+    clean_workspace = re.sub(r"[^A-Za-z0-9._-]", "", (workspace_id or "").strip())[:64] or "ws-med-01"
+
+    parsed_result["id"] = f"doc-{uuid.uuid4().hex[:12]}"
+    parsed_result["filename"] = safe_filename
+    parsed_result["size_bytes"] = len(content)
+    parsed_result["domain"] = clean_domain
+    parsed_result["workspace_id"] = clean_workspace
+    parsed_result["is_private"] = True
+
+    try:
         saved_doc = document_store.save(parsed_result)
         return saved_doc
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Failed to parse PDF: {str(e)}")
+    except Exception as exc:
+        log_sanitized_error(logger, f"Failed to persist parsed PDF '{safe_filename}'", exc, level=logging.ERROR)
+        raise HTTPException(
+            status_code=500,
+            detail="PDF was parsed, but saving it to the document store failed. Please retry.",
+        )
 
 
 @router.get("/documents")
@@ -59,13 +206,17 @@ async def get_document(doc_id: str = Path(..., description="Document identifier"
 @router.post("/documents/{doc_id}/ask")
 async def ask_document_question(
     doc_id: str = Path(..., description="Document identifier"),
-    payload: Dict[str, str] = Body(...)
+    payload: Dict[str, str] = Body(...),
+    _: None = Depends(rate_limit_dependency("pdf_ask")),
 ) -> Dict[str, Any]:
     """
     Answers user questions by looking directly at the PDF content,
     grounding the answer in specific page numbers and traceable chunks.
     """
-    question = payload.get("question", "").strip()
+    if not document_store.get_by_id(doc_id):
+        raise HTTPException(status_code=404, detail=f"Document '{doc_id}' not found.")
+
+    question = (payload.get("question") or "").strip()
     if not question:
         raise HTTPException(status_code=400, detail="Question cannot be empty.")
 

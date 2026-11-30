@@ -5,9 +5,13 @@ Provides authentic DOI validation, publisher verification, and citation counts.
 """
 
 from typing import Dict, Any, Optional, List
+import logging
 import httpx
 import urllib.parse
 from services.models import NormalizedPaper, Author
+from services.security import log_sanitized_error
+
+logger = logging.getLogger("researchmind.crossref")
 
 CROSSREF_BASE_URL = "https://api.crossref.org"
 
@@ -100,11 +104,20 @@ class CrossrefClient:
                         "error": f"Crossref service returned status {resp.status_code}.",
                         "verification_status": "unverified"
                     }
-        except (httpx.TimeoutException, httpx.RequestError) as e:
+        except httpx.TimeoutException as exc:
+            log_sanitized_error(logger, "Crossref verification request timed out", exc)
             return {
                 "is_valid": False,
                 "doi": doi,
-                "error": f"Connection to Crossref timed out: {str(e)}",
+                "error": "Connection to Crossref timed out.",
+                "verification_status": "unverified"
+            }
+        except httpx.RequestError as exc:
+            log_sanitized_error(logger, "Crossref verification request error", exc)
+            return {
+                "is_valid": False,
+                "doi": doi,
+                "error": "Unable to reach Crossref verification service.",
                 "verification_status": "unverified"
             }
 

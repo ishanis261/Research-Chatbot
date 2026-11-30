@@ -7,9 +7,15 @@ Enables grounded Q&A by looking directly at the PDF content.
 
 import os
 import json
+import logging
 import re
+import tempfile
 from typing import List, Dict, Any, Optional
 from datetime import datetime
+
+from services.security import log_sanitized_error
+
+logger = logging.getLogger("researchmind.doc_store")
 
 DOCS_FILE = os.path.join(os.path.dirname(__file__), "..", "data", "uploaded_docs.json")
 
@@ -237,8 +243,8 @@ class DocumentStore:
                     for d in docs_list:
                         self.documents[d["id"]] = self._normalize_doc(d)
                 return
-            except Exception:
-                pass
+            except Exception as exc:
+                log_sanitized_error(logger, "Failed to load document store JSON; using seed data", exc)
 
         # Seed initial documents
         for d in _get_seed_documents():
@@ -246,12 +252,28 @@ class DocumentStore:
         self._save()
 
     def _save(self):
+        tmp_path: Optional[str] = None
         try:
             self._ensure_storage_dir()
-            with open(DOCS_FILE, "w", encoding="utf-8") as f:
-                json.dump(list(self.documents.values()), f, indent=2, ensure_ascii=False)
-        except Exception as e:
-            print(f"Warning: Failed to persist documents to disk: {e}")
+            folder = os.path.dirname(os.path.abspath(DOCS_FILE))
+            with tempfile.NamedTemporaryFile(
+                mode="w",
+                encoding="utf-8",
+                dir=folder,
+                prefix=".uploaded_docs_",
+                suffix=".tmp",
+                delete=False,
+            ) as tmp_file:
+                tmp_path = tmp_file.name
+                json.dump(list(self.documents.values()), tmp_file, indent=2, ensure_ascii=False)
+            os.replace(tmp_path, DOCS_FILE)
+        except Exception as exc:
+            log_sanitized_error(logger, "Failed to persist document store to disk", exc)
+            if tmp_path and os.path.exists(tmp_path):
+                try:
+                    os.remove(tmp_path)
+                except OSError:
+                    pass
 
     def get_all(self, workspace_id: Optional[str] = None) -> List[Dict[str, Any]]:
         docs = list(self.documents.values())

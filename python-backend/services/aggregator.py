@@ -6,6 +6,7 @@ strict academic integrity.
 """
 
 import asyncio
+import logging
 import re
 from typing import List, Dict, Any, Optional, Set
 from services.models import NormalizedPaper, SearchResponse, SourceInfo
@@ -14,6 +15,9 @@ from services.semanticscholar_client import SemanticScholarClient
 from services.pubmed_client import PubMedClient
 from services.arxiv_client import ArXivClient
 from services.crossref_client import CrossrefClient
+from services.security import log_sanitized_error
+
+logger = logging.getLogger("researchmind.aggregator")
 
 
 class AcademicAggregator:
@@ -148,7 +152,12 @@ class AcademicAggregator:
         for src_name, res in zip(source_order, results):
             sources_contacted.append(src_name)
             if isinstance(res, Exception):
-                source_errors[src_name] = f"Source query error: {str(res)}"
+                log_sanitized_error(logger, f"Provider search failure in {src_name}", res)
+                source_errors[src_name] = (
+                    "Request timed out."
+                    if isinstance(res, TimeoutError)
+                    else "Provider temporarily unavailable."
+                )
             elif isinstance(res, list):
                 all_papers.extend(res)
 

@@ -5,6 +5,12 @@ import { Paper, ResearchDomain } from '@/lib/types';
 import { DomainBadge } from './DomainBadge';
 import { formatNumber, generateBibTeX } from '@/lib/utils';
 import {
+  buildSafeArxivUrl,
+  buildSafeDoiUrl,
+  buildSafePubmedUrl,
+  sanitizeExternalUrl,
+} from '@/lib/url-safety';
+import {
   Bookmark,
   BookmarkCheck,
   ExternalLink,
@@ -55,11 +61,10 @@ export const PaperCard: React.FC<PaperCardProps> = ({
       ? paper.authors.map((a) => a.name).join(', ')
       : 'Authors not reported';
 
-  const doiUrl = paper.doi
-    ? paper.doi.startsWith('http')
-      ? paper.doi
-      : `https://doi.org/${paper.doi}`
-    : null;
+  const doiUrl = buildSafeDoiUrl(paper.doi);
+  const safePdfUrl = sanitizeExternalUrl(paper.open_access_pdf, { allowHttp: true });
+  const safeArxivUrl = buildSafeArxivUrl(paper.arxiv_id);
+  const safePubmedUrl = buildSafePubmedUrl(paper.pubmed_id);
 
   return (
     <article className="rounded-xl border border-border bg-surface p-5 shadow-subtle hover:border-border-strong transition-colors duration-150 space-y-3 text-ink-primary">
@@ -220,9 +225,9 @@ export const PaperCard: React.FC<PaperCardProps> = ({
         </span>
 
         <div className="flex items-center gap-3 text-[11px]">
-          {paper.open_access_pdf && (
+          {safePdfUrl && (
             <a
-              href={paper.open_access_pdf}
+              href={safePdfUrl}
               target="_blank"
               rel="noopener noreferrer"
               className="inline-flex items-center gap-1 text-status-success hover:underline font-medium"
@@ -242,9 +247,9 @@ export const PaperCard: React.FC<PaperCardProps> = ({
               <ExternalLink className="w-3 h-3" />
             </a>
           )}
-          {paper.arxiv_id && (
+          {safeArxivUrl && paper.arxiv_id && (
             <a
-              href={`https://arxiv.org/abs/${paper.arxiv_id}`}
+              href={safeArxivUrl}
               target="_blank"
               rel="noopener noreferrer"
               className="inline-flex items-center gap-1 text-ink-secondary hover:text-ink-primary font-mono hover:underline"
@@ -252,9 +257,9 @@ export const PaperCard: React.FC<PaperCardProps> = ({
               arXiv:{paper.arxiv_id}
             </a>
           )}
-          {paper.pubmed_id && (
+          {safePubmedUrl && paper.pubmed_id && (
             <a
-              href={`https://pubmed.ncbi.nlm.nih.gov/${paper.pubmed_id}/`}
+              href={safePubmedUrl}
               target="_blank"
               rel="noopener noreferrer"
               className="inline-flex items-center gap-1 text-ink-secondary hover:text-ink-primary font-mono hover:underline"

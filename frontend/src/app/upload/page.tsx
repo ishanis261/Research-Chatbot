@@ -95,9 +95,23 @@ export default function UploadPage() {
     }
   };
 
+  const MAX_CLIENT_UPLOAD_BYTES = 20 * 1024 * 1024;
+
   const processFileUpload = async (file: File) => {
     if (!file.name.toLowerCase().endsWith('.pdf')) {
       setErrorMessage('Only PDF files (.pdf) are supported for scientific analysis.');
+      setSuccessMessage(null);
+      return;
+    }
+
+    if (file.size === 0) {
+      setErrorMessage('The selected PDF file is empty.');
+      setSuccessMessage(null);
+      return;
+    }
+
+    if (file.size > MAX_CLIENT_UPLOAD_BYTES) {
+      setErrorMessage('PDF file exceeds the maximum allowed upload size of 20 MB.');
       setSuccessMessage(null);
       return;
     }

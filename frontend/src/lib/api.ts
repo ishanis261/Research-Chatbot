@@ -44,12 +44,48 @@ async function parseErrorMessage(res: Response, fallback: string): Promise<strin
   return `${fallback} (HTTP ${res.status})`;
 }
 
-async function apiFetch<T>(path: string, init?: RequestInit): Promise<T> {
+const DEFAULT_API_TIMEOUT_MS = 45000;
+const CHAT_API_TIMEOUT_MS = 240000;
+const PDF_API_TIMEOUT_MS = 120000;
+
+interface ApiFetchOptions extends RequestInit {
+  timeoutMs?: number;
+}
+
+async function apiFetch<T>(path: string, init?: ApiFetchOptions): Promise<T> {
   const url = `${API_BASE_URL}${path}`;
+  const { timeoutMs = DEFAULT_API_TIMEOUT_MS, signal: externalSignal, ...fetchInit } = init || {};
+  const controller = new AbortController();
+  let timedOut = false;
+
+  const onExternalAbort = () => controller.abort();
+  if (externalSignal) {
+    if (externalSignal.aborted) {
+      controller.abort();
+    } else {
+      externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+    }
+  }
+
+  const timer =
+    timeoutMs > 0
+      ? setTimeout(() => {
+        timedOut = true;
+        controller.abort();
+      }, timeoutMs)
+      : null;
+
   let res: Response;
   try {
-    res = await fetch(url, init);
+    res = await fetch(url, { ...fetchInit, signal: controller.signal });
   } catch (err) {
+    if (timedOut) {
+      throw new ApiError(
+        `Request timed out after ${Math.round(timeoutMs / 1000)}s while waiting for ResearchMind backend. Please retry.`,
+        408,
+        url
+      );
+    }
     const detail =
       err instanceof Error ? err.message : 'Network request failed';
     throw new ApiError(
@@ -57,6 +93,11 @@ async function apiFetch<T>(path: string, init?: RequestInit): Promise<T> {
       0,
       url
     );
+  } finally {
+    if (timer) clearTimeout(timer);
+    if (externalSignal) {
+      externalSignal.removeEventListener('abort', onExternalAbort);
+    }
   }
 
   if (!res.ok) {
@@ -85,16 +126,16 @@ export function normalizeUploadedDoc(raw: Record<string, unknown>): UploadedDoc 
     typeof d.pages === 'number'
       ? d.pages
       : typeof d.total_pages === 'number'
-      ? d.total_pages
-      : 0;
+        ? d.total_pages
+        : 0;
   const resolvedChunks =
     typeof d.chunk_count === 'number'
       ? d.chunk_count
       : typeof d.chunks_count === 'number'
-      ? d.chunks_count
-      : Array.isArray(d.chunks)
-      ? d.chunks.length
-      : 0;
+        ? d.chunks_count
+        : Array.isArray(d.chunks)
+          ? d.chunks.length
+          : 0;
   const resolvedTitle = d.inferred_title || d.title || d.filename;
 
   return {
@@ -108,8 +149,8 @@ export function normalizeUploadedDoc(raw: Record<string, unknown>): UploadedDoc 
     sections_extracted: Array.isArray(d.sections_extracted)
       ? d.sections_extracted
       : Array.isArray(d.section_breakdown)
-      ? d.section_breakdown.map((s) => s.title)
-      : [],
+        ? d.section_breakdown.map((s) => s.title)
+        : [],
   };
 }
 
@@ -137,6 +178,9 @@ export interface ChatQueryResponse {
   is_suggestion: boolean;
   retrieval_mode?: string | null;
   model_used?: string | null;
+  finish_reason?: string | null;
+  is_complete?: boolean;
+  continuation_count?: number;
   filters_detected: Record<string, unknown>;
 }
 
@@ -153,9 +197,13 @@ export async function sendChatQuery(
     is_suggestion?: boolean;
     retrieval_mode?: string | null;
     model_used?: string | null;
+    finish_reason?: string | null;
+    is_complete?: boolean;
+    continuation_count?: number;
     filters_detected?: Record<string, unknown>;
   }>('/api/research/chat', {
     method: 'POST',
+    timeoutMs: CHAT_API_TIMEOUT_MS,
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
       message: payload.message,
@@ -177,6 +225,9 @@ export async function sendChatQuery(
     is_suggestion: Boolean(raw.is_suggestion),
     retrieval_mode: raw.retrieval_mode ?? null,
     model_used: raw.model_used ?? null,
+    finish_reason: raw.finish_reason ?? null,
+    is_complete: raw.is_complete ?? true,
+    continuation_count: raw.continuation_count ?? 0,
     filters_detected: raw.filters_detected || {},
   };
 }
@@ -223,6 +274,7 @@ export async function uploadPdfDocument(
 
   const raw = await apiFetch<Record<string, unknown>>('/pdf/parse', {
     method: 'POST',
+    timeoutMs: PDF_API_TIMEOUT_MS,
     body: formData,
   });
 
@@ -255,6 +307,7 @@ export async function askDocumentQuestion(
     `/pdf/documents/${encodeURIComponent(docId)}/ask`,
     {
       method: 'POST',
+      timeoutMs: PDF_API_TIMEOUT_MS,
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ question }),
     }

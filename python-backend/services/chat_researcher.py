@@ -370,6 +370,9 @@ class ChatResearcherService:
                 is_suggestion=synthesis.is_suggestion,
                 retrieval_mode="pdf_document",
                 model_used=synthesis.model_used,
+                finish_reason=synthesis.finish_reason,
+                is_complete=synthesis.is_complete,
+                continuation_count=synthesis.continuation_count,
                 filters_detected=filters_detected,
             )
 
@@ -440,5 +443,8 @@ class ChatResearcherService:
             is_suggestion=synthesis.is_suggestion,
             retrieval_mode=retrieval_mode,
             model_used=synthesis.model_used,
+            finish_reason=synthesis.finish_reason,
+            is_complete=synthesis.is_complete,
+            continuation_count=synthesis.continuation_count,
             filters_detected=filters,
         )

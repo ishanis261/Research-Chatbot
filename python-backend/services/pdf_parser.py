@@ -8,8 +8,49 @@ and intelligent AI questions about the uploaded PDF.
 """
 
 import fitz  # PyMuPDF
+import logging
+import os
 import re
 from typing import List, Dict, Any, Optional
+
+from services.security import is_valid_pdf_signature, log_sanitized_error
+
+logger = logging.getLogger("researchmind.pdf_parser")
+
+DEFAULT_MAX_PDF_PAGES = 300
+
+
+class PDFSecurityError(Exception):
+    """Base validation/limit exception for PDF parsing."""
+
+    def __init__(self, detail: str, status_code: int = 400):
+        super().__init__(detail)
+        self.detail = detail
+        self.status_code = status_code
+
+
+class PDFValidationError(PDFSecurityError):
+    """Raised when uploaded bytes are not a valid, readable, non-encrypted PDF."""
+
+    def __init__(self, detail: str = "Invalid or corrupted PDF file."):
+        super().__init__(detail, status_code=400)
+
+
+class PDFPageLimitError(PDFSecurityError):
+    """Raised when a PDF exceeds the configured maximum page limit."""
+
+    def __init__(self, detail: str):
+        super().__init__(detail, status_code=413)
+
+
+def get_max_pdf_pages() -> int:
+    raw = os.getenv("MAX_PDF_PAGES", "").strip()
+    if not raw:
+        return DEFAULT_MAX_PDF_PAGES
+    try:
+        return max(1, min(int(raw), 5000))
+    except ValueError:
+        return DEFAULT_MAX_PDF_PAGES
 
 SECTION_REGEXES = {
     "abstract": re.compile(r"^(abstract|summary|executive summary)", re.IGNORECASE),
@@ -24,60 +65,96 @@ SECTION_REGEXES = {
 
 
 class AcademicPDFParser:
-    def __init__(self, target_chunk_size: int = 500, overlap: int = 80):
+    def __init__(
+        self,
+        target_chunk_size: int = 500,
+        overlap: int = 80,
+        max_pages: Optional[int] = None,
+    ):
         self.target_chunk_size = target_chunk_size
         self.overlap = overlap
+        self.max_pages = max_pages
 
     def parse_pdf_bytes(self, pdf_bytes: bytes) -> Dict[str, Any]:
         """
-        Parses an academic PDF into structured sections, metadata,
+        Validates and parses an academic PDF into structured sections, metadata,
         traceable chunks, executive summaries, and suggested questions.
         """
-        doc = fitz.open(stream=pdf_bytes, filetype="pdf")
-        total_pages = len(doc)
-        
-        # Extract native PDF metadata
-        doc_metadata = doc.metadata or {}
-        raw_title = doc_metadata.get("title", "")
-        author_string = doc_metadata.get("author", "")
+        if not pdf_bytes:
+            raise PDFValidationError("Uploaded PDF file is empty.")
+        if not is_valid_pdf_signature(pdf_bytes):
+            raise PDFValidationError("File content is not a valid PDF document (missing %PDF signature).")
 
-        extracted_pages: List[Dict[str, Any]] = []
-        full_text_blocks: List[Dict[str, Any]] = []
-        section_first_pages: Dict[str, int] = {}
+        page_limit = self.max_pages if self.max_pages is not None else get_max_pdf_pages()
+        doc = None
+        try:
+            doc = fitz.open(stream=pdf_bytes, filetype="pdf")
+            if getattr(doc, "needs_pass", False):
+                raise PDFValidationError("Encrypted or password-protected PDF files are not supported.")
 
-        current_section = "front_matter"
+            total_pages = len(doc)
+            if total_pages <= 0:
+                raise PDFValidationError("Uploaded PDF contains no readable pages.")
+            if total_pages > page_limit:
+                raise PDFPageLimitError(
+                    f"PDF has {total_pages} pages, exceeding the maximum allowed limit of {page_limit} pages."
+                )
 
-        for page_num in range(total_pages):
-            page = doc[page_num]
-            # Use sort=True for natural two-column reading flow
-            text_blocks = page.get_text("blocks", sort=True)
-            
-            page_text = []
-            for block in text_blocks:
-                # block format: (x0, y0, x1, y1, text, block_no, block_type)
-                text = block[4].strip()
-                if not text:
-                    continue
+            # Extract native PDF metadata
+            doc_metadata = doc.metadata or {}
+            raw_title = (doc_metadata.get("title") or "").strip()[:250]
+            author_string = (doc_metadata.get("author") or "").strip()[:200]
 
-                # Check if block is a section header
-                detected_sec = self._detect_section_header(text)
-                if detected_sec:
-                    current_section = detected_sec
-                    if current_section not in section_first_pages:
-                        section_first_pages[current_section] = page_num + 1
+            extracted_pages: List[Dict[str, Any]] = []
+            full_text_blocks: List[Dict[str, Any]] = []
+            section_first_pages: Dict[str, int] = {}
 
-                full_text_blocks.append({
+            current_section = "front_matter"
+
+            for page_num in range(total_pages):
+                page = doc[page_num]
+                # Use sort=True for natural two-column reading flow
+                text_blocks = page.get_text("blocks", sort=True)
+
+                page_text = []
+                for block in text_blocks:
+                    # block format: (x0, y0, x1, y1, text, block_no, block_type)
+                    text = str(block[4]).strip()
+                    if not text:
+                        continue
+
+                    # Check if block is a section header
+                    detected_sec = self._detect_section_header(text)
+                    if detected_sec:
+                        current_section = detected_sec
+                        if current_section not in section_first_pages:
+                            section_first_pages[current_section] = page_num + 1
+
+                    full_text_blocks.append({
+                        "page_number": page_num + 1,
+                        "section": current_section,
+                        "bbox": (block[0], block[1], block[2], block[3]),
+                        "text": text
+                    })
+                    page_text.append(text)
+
+                extracted_pages.append({
                     "page_number": page_num + 1,
-                    "section": current_section,
-                    "bbox": (block[0], block[1], block[2], block[3]),
-                    "text": text
+                    "text": "\n\n".join(page_text)
                 })
-                page_text.append(text)
-
-            extracted_pages.append({
-                "page_number": page_num + 1,
-                "text": "\n\n".join(page_text)
-            })
+        except PDFSecurityError:
+            raise
+        except Exception as exc:
+            log_sanitized_error(logger, "PyMuPDF failed to parse uploaded PDF", exc)
+            raise PDFValidationError(
+                "Unable to parse PDF file. Ensure it is a valid, uncorrupted PDF document."
+            ) from exc
+        finally:
+            if doc is not None:
+                try:
+                    doc.close()
+                except Exception:
+                    pass
 
         # Infer title if metadata is empty (first high-confidence text block on page 1)
         inferred_title = raw_title
@@ -100,7 +177,6 @@ class AcademicPDFParser:
             total_pages=total_pages
         )
 
-        doc.close()
         return {
             "title": inferred_title or "Uploaded Academic Paper",
             "author": author_string or "Academic Researcher",

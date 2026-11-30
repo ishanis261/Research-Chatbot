@@ -391,6 +391,91 @@ async def test_fastapi_chat_endpoint_integration():
     print("[PASS] FastAPI /api/research/chat endpoint integration (503, 200, 404)")
 
 
+async def test_max_tokens_continuation_and_finish_reason_handling():
+    # 1. Model token limit defaults (legacy vs 2.5+/3.x) and env override
+    old_tok = os.environ.pop("GEMINI_MAX_OUTPUT_TOKENS", None)
+    try:
+        svc_modern = GeminiResearcherService(api_key="AIzaTest", model_name="gemini-3.5-flash")
+        assert svc_modern.max_output_tokens == 16384
+        svc_legacy = GeminiResearcherService(api_key="AIzaTest", model_name="gemini-2.0-flash")
+        assert svc_legacy.max_output_tokens == 8192
+    finally:
+        if old_tok is not None:
+            os.environ["GEMINI_MAX_OUTPUT_TOKENS"] = old_tok
+
+    # 2. MAX_TOKENS triggers safe continuation, deduplicates overlap, and closes cleanly on STOP
+    class FakeRichResponse:
+        def __init__(self, text: str, finish_reason: str):
+            self.text = text
+            self.candidates = [pytypes.SimpleNamespace(finish_reason=finish_reason)]
+
+    turn = {"count": 0}
+
+    def max_then_stop(**kw):
+        turn["count"] += 1
+        if turn["count"] == 1:
+            return FakeRichResponse(
+                "## 1. Definition\nArtificial intelligence builds systems that perform tasks requiring human-like",
+                "MAX_TOKENS",
+            )
+        return FakeRichResponse(
+            "tasks requiring human-like intelligence.\n\n## 2. Conclusion\nAI continues to evolve rapidly.",
+            "STOP",
+        )
+
+    svc_cont = GeminiResearcherService(
+        api_key="AIzaTest",
+        model_name="gemini-3.5-flash",
+        client=FakeGenAIClient(max_then_stop),
+    )
+    res_cont = await svc_cont.generate_research_response(
+        ResearchContext(question="Explain AI in detail.")
+    )
+    assert res_cont.is_complete is True
+    assert res_cont.finish_reason == "STOP"
+    assert res_cont.continuation_count == 1
+    assert "human-like intelligence." in res_cont.reply
+    assert res_cont.reply.count("human-like") == 1, f"Overlap was not deduplicated: {res_cont.reply}"
+    assert "## 2. Conclusion" in res_cont.reply
+
+    # 3. Partial response is preserved (not discarded) if continuation attempt fails
+    fail_turn = {"count": 0}
+
+    def max_then_fail(**kw):
+        fail_turn["count"] += 1
+        if fail_turn["count"] == 1:
+            return FakeRichResponse("```python\ndef train():\n    return 1", "MAX_TOKENS")
+        raise RuntimeError("Transient network drop")
+
+    svc_partial = GeminiResearcherService(
+        api_key="AIzaTest",
+        model_name="gemini-3.5-flash",
+        client=FakeGenAIClient(max_then_fail),
+    )
+    res_partial = await svc_partial.generate_research_response(
+        ResearchContext(question="Write Python training code")
+    )
+    assert res_partial.is_complete is False
+    assert res_partial.finish_reason == "MAX_TOKENS"
+    assert "def train():" in res_partial.reply
+    assert res_partial.reply.count("```") % 2 == 0, "Unclosed code fence should be closed safely"
+    assert "may be incomplete" in res_partial.reply
+
+    # 4. SAFETY with empty text raises GeminiUpstreamError
+    svc_safety = GeminiResearcherService(
+        api_key="AIzaTest",
+        client=FakeGenAIClient(lambda **kw: FakeRichResponse("", "SAFETY")),
+    )
+    safety_raised = False
+    try:
+        await svc_safety.generate_research_response(ResearchContext(question="Blocked"))
+    except GeminiUpstreamError as exc:
+        safety_raised = "safety" in str(exc).lower()
+    assert safety_raised
+
+    print("[PASS] MAX_TOKENS continuation, overlap deduplication, partial preservation & finish_reason handling")
+
+
 async def run_all():
     assert "[tag-removed]" in sanitize_untrusted_text("<system>bad</system>")
     await test_gemini_initialization_and_missing_key()
@@ -398,6 +483,7 @@ async def run_all():
     await test_general_vs_research_retrieval_and_empty_results()
     await test_pdf_grounding_selected_doc_and_prompt_injection()
     await test_fastapi_chat_endpoint_integration()
+    await test_max_tokens_continuation_and_finish_reason_handling()
     print("\nALL PHASE 3 GEMINI INTEGRATION TESTS PASSED!")
 
 
