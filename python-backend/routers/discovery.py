@@ -2,6 +2,7 @@ import logging
 from fastapi import APIRouter, Query, HTTPException, Depends
 from typing import Optional, List, Dict, Any
 from services.academic_discovery import AcademicDiscoveryService
+from services.auth import AuthenticatedUser, get_current_user
 from services.rate_limiter import rate_limit_dependency
 from services.security import log_sanitized_error
 
@@ -17,6 +18,7 @@ async def search_academic_papers(
     domain: Optional[str] = Query(None, description="Academic domain filter"),
     source: str = Query("all", description="Source: 'openalex', 'arxiv', or 'all'"),
     limit: int = Query(15, ge=1, le=50),
+    user: AuthenticatedUser = Depends(get_current_user),
     _: None = Depends(rate_limit_dependency("search")),
 ) -> Dict[str, Any]:
     """

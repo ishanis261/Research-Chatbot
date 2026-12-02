@@ -82,6 +82,8 @@ class ChatRequest(BaseModel):
     document_id: Optional[str] = None
     workspace_id: Optional[str] = None
     workspace_title: Optional[str] = None
+    session_id: Optional[str] = None
+    is_retry: bool = False
     history: Optional[List[Dict[str, str]]] = Field(default_factory=list)
 
 

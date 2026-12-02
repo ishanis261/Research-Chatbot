@@ -3,10 +3,12 @@
 import React, { useState, useEffect } from 'react';
 import { usePathname } from 'next/navigation';
 import { Bot, X } from 'lucide-react';
+import { useAuth } from '@/components/auth/AuthProvider';
 import { ResearchChatWorkspace } from './ResearchChatWorkspace';
 
 export const FloatingChatWidget: React.FC = () => {
   const pathname = usePathname();
+  const { user, loading } = useAuth();
   const [isOpen, setIsOpen] = useState(false);
 
   // Close with Escape when widget is open
@@ -19,8 +21,14 @@ export const FloatingChatWidget: React.FC = () => {
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [isOpen]);
 
-  // On /chat the full-page chat workspace is already active
-  if (pathname === '/chat') {
+  // Hide on auth routes, /chat full workspace, or while unauthenticated
+  if (
+    loading ||
+    !user ||
+    pathname === '/chat' ||
+    pathname === '/login' ||
+    pathname === '/register'
+  ) {
     return null;
   }
 

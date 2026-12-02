@@ -1,17 +1,35 @@
 'use client';
 
-import { useEffect, useState } from 'react';
-import { CURRENT_USER } from './mock-data';
-import { ResearchDomain, UserProfile } from './types';
+import { useCallback, useEffect, useState } from 'react';
+import {
+  fetchUserProfileApi,
+  updateUserProfileApi,
+  uploadProfileAvatarApi,
+} from './api';
+import { createClient } from './supabase/client';
+import { ResearchDomain, UserPreferences, UserProfile } from './types';
 
 export const USER_PROFILE_STORAGE_KEY = 'researchmind.user.profile.v1';
 export const USER_PREFS_STORAGE_KEY = 'researchmind.user.preferences.v1';
 export const PROFILE_SYNC_EVENT = 'researchmind:profile-updated';
 
-export interface UserPreferences {
-  privateByDefault: boolean;
-  enforceDoiChecks: boolean;
-}
+export const DEFAULT_USER_PROFILE: UserProfile = {
+  id: '',
+  full_name: '',
+  username: '',
+  email: '',
+  institution: '',
+  primary_domain: 'computer_science_ai',
+  role: 'Researcher',
+  academic_role: 'Researcher',
+  avatar_url: null,
+  research_interests: [],
+  biography: '',
+  preferences: {
+    privateByDefault: true,
+    enforceDoiChecks: true,
+  },
+};
 
 const VALID_DOMAINS: ResearchDomain[] = [
   'engineering',
@@ -27,112 +45,147 @@ function isValidDomain(value: unknown): value is ResearchDomain {
   return typeof value === 'string' && VALID_DOMAINS.includes(value as ResearchDomain);
 }
 
-/**
- * Loads the persisted researcher profile from localStorage, falling back cleanly
- * to CURRENT_USER defaults when nothing is saved yet. Preserves intentional empty
- * names (`""`) so components can apply graceful default greetings.
- */
-export function loadUserProfile(): UserProfile {
-  if (typeof window === 'undefined') {
-    return { ...CURRENT_USER };
-  }
+function normalizeProfile(raw: Partial<UserProfile>): UserProfile {
+  return {
+    id: typeof raw.id === 'string' ? raw.id : '',
+    full_name: typeof raw.full_name === 'string' ? raw.full_name.trim() : '',
+    username: typeof raw.username === 'string' ? raw.username.trim() : '',
+    email: typeof raw.email === 'string' ? raw.email.trim() : '',
+    institution: typeof raw.institution === 'string' ? raw.institution.trim() : '',
+    primary_domain: isValidDomain(raw.primary_domain)
+      ? raw.primary_domain
+      : 'computer_science_ai',
+    role: typeof raw.academic_role === 'string' && raw.academic_role
+      ? raw.academic_role
+      : typeof raw.role === 'string' && raw.role
+      ? raw.role
+      : 'Researcher',
+    academic_role: typeof raw.academic_role === 'string' && raw.academic_role
+      ? raw.academic_role
+      : typeof raw.role === 'string' && raw.role
+      ? raw.role
+      : 'Researcher',
+    avatar_url: raw.avatar_url || null,
+    research_interests: Array.isArray(raw.research_interests)
+      ? raw.research_interests.map((x) => String(x).trim()).filter(Boolean)
+      : [],
+    biography: typeof raw.biography === 'string' ? raw.biography.trim() : '',
+    preferences: {
+      privateByDefault: Boolean(raw.preferences?.privateByDefault ?? true),
+      enforceDoiChecks: Boolean(raw.preferences?.enforceDoiChecks ?? true),
+    },
+  };
+}
 
+export function loadCachedUserProfile(): UserProfile {
+  if (typeof window === 'undefined') {
+    return { ...DEFAULT_USER_PROFILE };
+  }
   try {
     const raw = window.localStorage.getItem(USER_PROFILE_STORAGE_KEY);
-    if (!raw) return { ...CURRENT_USER };
+    if (!raw) return { ...DEFAULT_USER_PROFILE };
     const parsed = JSON.parse(raw);
-    if (!parsed || typeof parsed !== 'object') return { ...CURRENT_USER };
-
-    return {
-      ...CURRENT_USER,
-      id: typeof parsed.id === 'string' && parsed.id ? parsed.id : CURRENT_USER.id,
-      full_name:
-        typeof parsed.full_name === 'string' ? parsed.full_name.trim() : CURRENT_USER.full_name,
-      email: typeof parsed.email === 'string' ? parsed.email.trim() : CURRENT_USER.email,
-      institution:
-        typeof parsed.institution === 'string'
-          ? parsed.institution.trim()
-          : CURRENT_USER.institution,
-      primary_domain: isValidDomain(parsed.primary_domain)
-        ? parsed.primary_domain
-        : CURRENT_USER.primary_domain,
-      role: typeof parsed.role === 'string' && parsed.role ? parsed.role : CURRENT_USER.role,
-    };
+    if (!parsed || typeof parsed !== 'object') return { ...DEFAULT_USER_PROFILE };
+    return normalizeProfile(parsed);
   } catch {
-    return { ...CURRENT_USER };
+    return { ...DEFAULT_USER_PROFILE };
   }
 }
 
-/**
- * Persists user profile updates to localStorage and notifies all mounted
- * components (TopNavbar, Dashboard, Settings) immediately without a refresh.
- */
-export function saveUserProfile(updates: Partial<UserProfile>): UserProfile {
-  const current = loadUserProfile();
-  const next: UserProfile = {
-    ...current,
-    ...updates,
-    full_name:
-      updates.full_name !== undefined ? updates.full_name.trim() : current.full_name,
-    email: updates.email !== undefined ? updates.email.trim() : current.email,
-    institution:
-      updates.institution !== undefined ? updates.institution.trim() : current.institution,
-    primary_domain: isValidDomain(updates.primary_domain)
-      ? updates.primary_domain
-      : current.primary_domain,
-  };
-
+export function cacheUserProfile(profile: UserProfile): UserProfile {
+  const normalized = normalizeProfile(profile);
   if (typeof window !== 'undefined') {
     try {
-      window.localStorage.setItem(USER_PROFILE_STORAGE_KEY, JSON.stringify(next));
+      window.localStorage.setItem(
+        USER_PROFILE_STORAGE_KEY,
+        JSON.stringify(normalized)
+      );
+      if (normalized.preferences) {
+        window.localStorage.setItem(
+          USER_PREFS_STORAGE_KEY,
+          JSON.stringify(normalized.preferences)
+        );
+      }
     } catch {
-      // Ignore storage quota errors safely
+      // Ignore storage quota issues safely
     }
     window.dispatchEvent(new Event(PROFILE_SYNC_EVENT));
   }
+  return normalized;
+}
 
-  return next;
+export function clearCachedUserProfile(): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage.removeItem(USER_PROFILE_STORAGE_KEY);
+    window.localStorage.removeItem(USER_PREFS_STORAGE_KEY);
+  } catch {
+    // Ignore
+  }
+  window.dispatchEvent(new Event(PROFILE_SYNC_EVENT));
+}
+
+export function loadUserProfile(): UserProfile {
+  return loadCachedUserProfile();
 }
 
 export function loadUserPreferences(): UserPreferences {
-  const defaults: UserPreferences = {
-    privateByDefault: true,
-    enforceDoiChecks: true,
-  };
-  if (typeof window === 'undefined') return defaults;
-
-  try {
-    const raw = window.localStorage.getItem(USER_PREFS_STORAGE_KEY);
-    if (!raw) return defaults;
-    const parsed = JSON.parse(raw);
-    if (!parsed || typeof parsed !== 'object') return defaults;
-    return {
-      privateByDefault:
-        typeof parsed.privateByDefault === 'boolean'
-          ? parsed.privateByDefault
-          : defaults.privateByDefault,
-      enforceDoiChecks:
-        typeof parsed.enforceDoiChecks === 'boolean'
-          ? parsed.enforceDoiChecks
-          : defaults.enforceDoiChecks,
-    };
-  } catch {
-    return defaults;
-  }
-}
-
-export function saveUserPreferences(prefs: UserPreferences): void {
-  if (typeof window === 'undefined') return;
-  try {
-    window.localStorage.setItem(USER_PREFS_STORAGE_KEY, JSON.stringify(prefs));
-  } catch {
-    // Ignore storage quota errors safely
-  }
+  const cached = loadCachedUserProfile();
+  return (
+    cached.preferences || {
+      privateByDefault: true,
+      enforceDoiChecks: true,
+    }
+  );
 }
 
 /**
- * Formats the dashboard welcome greeting and handles blank names gracefully.
+ * Saves profile updates to Supabase via FastAPI and broadcasts immediate updates
+ * to all mounted consumers (Dashboard, TopNavbar, Settings) without a manual refresh.
  */
+export async function saveUserProfile(
+  updates: Partial<UserProfile>
+): Promise<UserProfile> {
+  const updated = await updateUserProfileApi(updates);
+  return cacheUserProfile(updated);
+}
+
+export async function uploadUserAvatar(file: File): Promise<UserProfile> {
+  const updated = await uploadProfileAvatarApi(file);
+  return cacheUserProfile(updated);
+}
+
+export async function syncProfileFromBackend(): Promise<UserProfile | null> {
+  if (typeof window === 'undefined') return null;
+  const supabase = createClient();
+  if (!supabase) return null;
+  const { data } = await supabase.auth.getSession();
+  if (!data.session?.access_token) {
+    return null;
+  }
+
+  try {
+    const remote = await fetchUserProfileApi();
+    return cacheUserProfile(remote);
+  } catch {
+    // Fallback to authenticated Supabase user metadata if backend is offline
+    const u = data.session.user;
+    const meta = (u.user_metadata || {}) as Record<string, unknown>;
+    return cacheUserProfile(
+      normalizeProfile({
+        id: u.id,
+        email: u.email || '',
+        full_name: typeof meta.full_name === 'string' ? meta.full_name : '',
+        username: typeof meta.username === 'string' ? meta.username : '',
+        primary_domain: isValidDomain(meta.primary_domain)
+          ? meta.primary_domain
+          : 'computer_science_ai',
+        avatar_url: typeof meta.avatar_url === 'string' ? meta.avatar_url : null,
+      })
+    );
+  }
+}
+
 export function formatWelcomeGreeting(fullName: string | null | undefined): string {
   const clean = (fullName || '').trim();
   if (!clean) {
@@ -141,9 +194,6 @@ export function formatWelcomeGreeting(fullName: string | null | undefined): stri
   return `Welcome back, ${clean}`;
 }
 
-/**
- * Computes avatar initials from a user name, defaulting safely when empty.
- */
 export function getUserInitials(fullName: string | null | undefined): string {
   const clean = (fullName || '').trim();
   if (!clean) return 'R';
@@ -157,35 +207,56 @@ export function getUserInitials(fullName: string | null | undefined): string {
   return initials || 'R';
 }
 
-/**
- * React hook keeping any consumer synchronized with persisted profile changes
- * across navigation, page reloads, same-tab saves, and other browser tabs.
- */
-export function useUserProfile(): { profile: UserProfile; hydrated: boolean } {
-  const [profile, setProfile] = useState<UserProfile>(CURRENT_USER);
+export function useUserProfile(): {
+  profile: UserProfile;
+  hydrated: boolean;
+  refreshProfile: () => Promise<void>;
+} {
+  const [profile, setProfile] = useState<UserProfile>(DEFAULT_USER_PROFILE);
   const [hydrated, setHydrated] = useState(false);
 
+  const refreshProfile = useCallback(async () => {
+    const cached = loadCachedUserProfile();
+    setProfile(cached);
+    setHydrated(true);
+    const remote = await syncProfileFromBackend();
+    if (remote) {
+      setProfile(remote);
+    }
+  }, []);
+
   useEffect(() => {
-    const refresh = () => {
-      setProfile(loadUserProfile());
+    const onLocalUpdate = () => {
+      setProfile(loadCachedUserProfile());
       setHydrated(true);
     };
 
-    refresh();
-
     const onStorage = (e: StorageEvent) => {
       if (e.key === USER_PROFILE_STORAGE_KEY || e.key === null) {
-        refresh();
+        onLocalUpdate();
       }
     };
 
-    window.addEventListener(PROFILE_SYNC_EVENT, refresh);
-    window.addEventListener('storage', onStorage);
-    return () => {
-      window.removeEventListener(PROFILE_SYNC_EVENT, refresh);
-      window.removeEventListener('storage', onStorage);
-    };
-  }, []);
+    refreshProfile();
 
-  return { profile, hydrated };
+    window.addEventListener(PROFILE_SYNC_EVENT, onLocalUpdate);
+    window.addEventListener('storage', onStorage);
+
+    const supabase = createClient();
+    const authSub = supabase?.auth.onAuthStateChange((event) => {
+      if (event === 'SIGNED_IN' || event === 'TOKEN_REFRESHED' || event === 'USER_UPDATED') {
+        refreshProfile();
+      } else if (event === 'SIGNED_OUT') {
+        clearCachedUserProfile();
+      }
+    });
+
+    return () => {
+      window.removeEventListener(PROFILE_SYNC_EVENT, onLocalUpdate);
+      window.removeEventListener('storage', onStorage);
+      authSub?.data.subscription.unsubscribe();
+    };
+  }, [refreshProfile]);
+
+  return { profile, hydrated, refreshProfile };
 }

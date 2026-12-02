@@ -2,6 +2,7 @@ import logging
 from fastapi import APIRouter, Query, HTTPException, Depends
 from typing import Dict, Any
 from services.academic_discovery import AcademicDiscoveryService
+from services.auth import AuthenticatedUser, get_current_user
 from services.rate_limiter import rate_limit_dependency
 from services.security import log_sanitized_error
 
@@ -14,6 +15,7 @@ discovery_service = AcademicDiscoveryService()
 @router.get("/doi")
 async def verify_paper_doi(
     doi: str = Query(..., description="Digital Object Identifier to verify"),
+    user: AuthenticatedUser = Depends(get_current_user),
     _: None = Depends(rate_limit_dependency("verify")),
 ) -> Dict[str, Any]:
     """

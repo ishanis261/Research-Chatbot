@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { Paper, ResearchDomain } from '@/lib/types';
 import { DomainBadge } from './DomainBadge';
 import { formatNumber, generateBibTeX } from '@/lib/utils';
@@ -43,6 +43,10 @@ export const PaperCard: React.FC<PaperCardProps> = ({
   const [showAbstract, setShowAbstract] = useState(false);
   const [showBibTeX, setShowBibTeX] = useState(false);
   const [copiedBib, setCopiedBib] = useState(false);
+
+  useEffect(() => {
+    setIsSaved(paper.is_saved ?? false);
+  }, [paper.is_saved]);
 
   const handleSave = () => {
     setIsSaved(!isSaved);

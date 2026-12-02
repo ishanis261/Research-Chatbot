@@ -18,7 +18,7 @@ _backend_dir = Path(__file__).resolve().parent
 load_dotenv(_backend_dir / ".env", override=False)
 load_dotenv(_backend_dir.parent / ".env", override=False)
 
-from routers import discovery, verify, pdf, research
+from routers import discovery, verify, pdf, research, workspace_data
 from services.security import log_sanitized_error, parse_cors_origins
 
 logger = logging.getLogger("researchmind.api")
@@ -35,7 +35,7 @@ app.add_middleware(
     CORSMiddleware,
     allow_origins=allowed_origins,
     allow_credentials=True,
-    allow_methods=["GET", "POST", "DELETE", "OPTIONS"],
+    allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
     allow_headers=["Content-Type", "Accept", "Authorization", "X-Requested-With"],
     expose_headers=["Retry-After", "X-RateLimit-Limit", "X-RateLimit-Remaining", "X-RateLimit-Reset"],
 )
@@ -62,6 +62,9 @@ app.include_router(pdf.router)
 
 # Mount Phase 2 Multi-Source Research Router
 app.include_router(research.router)
+
+# Mount Authenticated User Data & Persistence Router
+app.include_router(workspace_data.router)
 
 
 @app.get("/")

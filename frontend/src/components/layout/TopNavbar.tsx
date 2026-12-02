@@ -28,6 +28,7 @@ import {
 } from 'lucide-react';
 import { RESEARCH_DOMAINS } from '@/lib/domains';
 import { getUserInitials } from '@/lib/user-profile';
+import { sanitizeExternalUrl } from '@/lib/url-safety';
 import { useAuthProfile } from '@/components/auth/AuthProfileProvider';
 import { cn } from '@/lib/utils';
 
@@ -104,19 +105,23 @@ export const TopNavbar: React.FC = () => {
 
   const navContainerRef = useRef<HTMLDivElement>(null);
   const searchInputRef = useRef<HTMLInputElement>(null);
-  const { profile: authProfile, signOut, loading: authLoading } = useAuthProfile();
+  const { user, profile: authProfile, signOut } = useAuthProfile();
+  const isAuthPage = pathname === '/login' || pathname === '/register';
 
   const profile = authProfile || {
     id: '',
     full_name: 'Researcher',
-    email: '',
+    username: '',
+    email: user?.email || '',
     institution: '',
     primary_domain: 'computer_science_ai' as const,
-    role: 'researcher',
+    role: 'Researcher',
+    avatar_url: null,
   };
 
   const displayName = profile.full_name.trim() || 'Researcher';
   const userInitials = getUserInitials(profile.full_name);
+  const safeAvatarUrl = sanitizeExternalUrl(profile.avatar_url, { allowHttp: false });
   const userDomain =
     RESEARCH_DOMAINS[profile.primary_domain] || RESEARCH_DOMAINS.computer_science_ai;
 
@@ -179,6 +184,48 @@ export const TopNavbar: React.FC = () => {
   };
 
   const isResourcesActive = pathname?.startsWith('/upload') || pathname?.startsWith('/chat');
+
+  if (isAuthPage || !user) {
+    return (
+      <header className="sticky top-0 z-40 w-full bg-surface/95 backdrop-blur-sm border-b border-border">
+        <div className="max-w-7xl mx-auto px-4 sm:px-6 h-14 flex items-center justify-between gap-4">
+          <Link href="/login" className="flex items-center gap-2.5">
+            <div className="w-8 h-8 rounded-lg bg-accent text-white flex items-center justify-center shadow-subtle shrink-0">
+              <BookOpen className="w-4 h-4" />
+            </div>
+            <div className="flex items-center gap-1.5">
+              <span className="font-semibold text-sm text-ink-primary tracking-tight">
+                ResearchMind
+              </span>
+              <span className="text-[10px] font-semibold uppercase tracking-wider px-1.5 py-0.5 rounded bg-accent-soft text-accent border border-accent-border">
+                AI
+              </span>
+            </div>
+          </Link>
+
+          <div className="flex items-center gap-2 text-xs">
+            <Link
+              href="/login"
+              className={cn(
+                'px-3 py-1.5 rounded-lg font-medium transition-colors',
+                pathname === '/login'
+                  ? 'bg-surface-muted text-ink-primary'
+                  : 'text-ink-secondary hover:text-ink-primary hover:bg-surface-subtle'
+              )}
+            >
+              Sign In
+            </Link>
+            <Link
+              href="/register"
+              className="px-3 py-1.5 rounded-lg font-medium bg-accent text-white hover:bg-accent-hover transition-colors"
+            >
+              Register
+            </Link>
+          </div>
+        </div>
+      </header>
+    );
+  }
 
   return (
     <header
@@ -463,9 +510,17 @@ export const TopNavbar: React.FC = () => {
               aria-expanded={profileOpen}
               className="flex items-center gap-2 pl-1 pr-2 py-1 rounded-lg hover:bg-surface-muted transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40"
             >
-              <div className="w-7 h-7 rounded-full bg-accent-soft border border-accent-border text-accent flex items-center justify-center text-[11px] font-semibold">
-                {userInitials}
-              </div>
+              {safeAvatarUrl ? (
+                <img
+                  src={safeAvatarUrl}
+                  alt={displayName}
+                  className="w-7 h-7 rounded-full object-cover border border-border"
+                />
+              ) : (
+                <div className="w-7 h-7 rounded-full bg-accent-soft border border-accent-border text-accent flex items-center justify-center text-[11px] font-semibold">
+                  {userInitials}
+                </div>
+              )}
               <ChevronDown className="w-3.5 h-3.5 text-ink-muted hidden sm:block" />
             </button>
 
@@ -479,6 +534,11 @@ export const TopNavbar: React.FC = () => {
                   <p className="text-xs font-semibold text-ink-primary truncate">
                     {displayName}
                   </p>
+                  {profile.username && (
+                    <p className="text-[11px] text-accent font-mono truncate">
+                      @{profile.username}
+                    </p>
+                  )}
                   <p className="text-[11px] text-ink-secondary truncate">
                     {profile.role}
                   </p>

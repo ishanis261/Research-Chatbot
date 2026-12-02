@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { Paper, ResearchDomain } from '@/lib/types';
 import { DomainBadge } from './DomainBadge';
 import { Modal } from '@/components/ui/Modal';
@@ -40,6 +40,10 @@ export const PaperDetailModal: React.FC<PaperDetailModalProps> = ({
 }) => {
   const [copiedBib, setCopiedBib] = useState(false);
   const [isSaved, setIsSaved] = useState(paper?.is_saved ?? false);
+
+  useEffect(() => {
+    setIsSaved(paper?.is_saved ?? false);
+  }, [paper?.id, paper?.is_saved]);
 
   if (!paper) return null;
 

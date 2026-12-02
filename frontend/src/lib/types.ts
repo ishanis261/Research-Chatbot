@@ -115,6 +115,11 @@ export interface ProjectWorkspace {
   tags: string[];
 }
 
+export interface UserPreferences {
+  privateByDefault: boolean;
+  enforceDoiChecks: boolean;
+}
+
 export interface UserProfile {
   id: string;
   full_name: string;
@@ -123,9 +128,11 @@ export interface UserProfile {
   institution: string;
   primary_domain: ResearchDomain;
   role: string;
-  avatar_url?: string;
+  academic_role?: string;
+  avatar_url?: string | null;
   research_interests?: string[];
   biography?: string;
+  preferences?: UserPreferences;
   private_by_default?: boolean;
   enforce_doi_checks?: boolean;
 }

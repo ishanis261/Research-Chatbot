@@ -22,17 +22,28 @@ import {
   FolderKanban,
   MessageSquarePlus,
 } from 'lucide-react';
-import { MOCK_PROJECTS, MOCK_UPLOADED_DOCS } from '@/lib/mock-data';
 import {
   ChatMessage,
   ChatSession,
   Paper,
+  ProjectWorkspace,
   ResearchDomain,
   UploadedDoc,
 } from '@/lib/types';
 import { DOMAIN_LIST, RESEARCH_DOMAINS } from '@/lib/domains';
-import { ChatHistoryEntry, listDocuments, sendChatQuery } from '@/lib/api';
 import {
+  ChatHistoryEntry,
+  clearChatSessionMessagesApi,
+  createChatSessionApi,
+  deleteChatSessionApi,
+  listChatSessionsApi,
+  listDocuments,
+  listProjectsApi,
+  sendChatQuery,
+  updateChatSessionApi,
+} from '@/lib/api';
+import {
+  clearStoredChatSessions,
   createNewSession,
   generateSessionTitle,
   loadActiveSessionId,
@@ -40,6 +51,7 @@ import {
   saveActiveSessionId,
   saveChatSessions,
 } from '@/lib/chat-sessions';
+import { useAuthProfile } from '@/components/auth/AuthProfileProvider';
 import { MarkdownRenderer } from './MarkdownRenderer';
 import { VerifiedCitationPill } from '@/components/academic/VerifiedCitationPill';
 import { PaperCard } from '@/components/academic/PaperCard';
@@ -88,11 +100,13 @@ export const ResearchChatWorkspace: React.FC<ResearchChatWorkspaceProps> = ({
 }) => {
   const isWidget = variant === 'widget';
 
+  const { user, loading: authLoading } = useAuthProfile();
   const [sessions, setSessions] = useState<ChatSession[]>([]);
   const [activeSessionId, setActiveSessionId] = useState<string>('');
   const [hydrated, setHydrated] = useState(false);
 
-  const [documents, setDocuments] = useState<UploadedDoc[]>(MOCK_UPLOADED_DOCS);
+  const [documents, setDocuments] = useState<UploadedDoc[]>([]);
+  const [projects, setProjects] = useState<ProjectWorkspace[]>([]);
   const [inputValue, setInputValue] = useState('');
   const [isLoading, setIsLoading] = useState(false);
   const [showHistoryDrawer, setShowHistoryDrawer] = useState(false);
@@ -137,28 +151,97 @@ export const ResearchChatWorkspace: React.FC<ResearchChatWorkspaceProps> = ({
   }, []);
 
   useEffect(() => {
-    syncFromStorage(initialDocId);
+    if (authLoading) return;
+    if (!user) {
+      clearStoredChatSessions();
+      setSessions([]);
+      setActiveSessionId('');
+      setDocuments([]);
+      setProjects([]);
+      setHydrated(true);
+      return;
+    }
+
+    let cancelled = false;
+
+    async function hydrateFromBackend() {
+      // Quick initial state from local cache while fetching Supabase-backed history
+      syncFromStorage(initialDocId);
+
+      try {
+        let remoteSessions = await listChatSessionsApi();
+        if (cancelled) return;
+
+        if (remoteSessions.length === 0) {
+          const created = await createChatSessionApi({
+            title: 'New Research Session',
+            domain: 'computer_science_ai',
+            document_id: initialDocId || 'all',
+            workspace_id: null,
+          });
+          if (cancelled) return;
+          remoteSessions = [created];
+        }
+
+        const storedActiveId = loadActiveSessionId();
+        let target =
+          remoteSessions.find((s) => s.id === storedActiveId) || remoteSessions[0];
+
+        if (initialDocId && target && target.document_id !== initialDocId) {
+          target = { ...target, document_id: initialDocId };
+          remoteSessions = remoteSessions.map((s) =>
+            s.id === target.id ? target : s
+          );
+          updateChatSessionApi(target.id, { document_id: initialDocId }).catch(
+            () => {}
+          );
+        }
+
+        saveChatSessions(remoteSessions);
+        if (target) saveActiveSessionId(target.id);
+        setSessions(remoteSessions);
+        if (target) setActiveSessionId(target.id);
+        setHydrated(true);
+      } catch {
+        // Offline/unconfigured Supabase fallback already loaded via syncFromStorage
+      }
+    }
+
+    hydrateFromBackend();
 
     const handleSync = () => {
       syncFromStorage();
     };
     window.addEventListener(SESSIONS_SYNC_EVENT, handleSync);
-    return () => window.removeEventListener(SESSIONS_SYNC_EVENT, handleSync);
-  }, [initialDocId, syncFromStorage]);
+    return () => {
+      cancelled = true;
+      window.removeEventListener(SESSIONS_SYNC_EVENT, handleSync);
+    };
+  }, [authLoading, user, initialDocId, syncFromStorage]);
 
   useEffect(() => {
-    async function fetchDocs() {
-      try {
-        const docs = await listDocuments();
-        if (docs.length > 0) {
-          setDocuments(docs);
-        }
-      } catch {
-        // Keep fallback document list if backend is offline
+    if (authLoading || !user) return;
+    let cancelled = false;
+
+    async function fetchContextData() {
+      const [docsResult, projectsResult] = await Promise.allSettled([
+        listDocuments(),
+        listProjectsApi(),
+      ]);
+      if (cancelled) return;
+      if (docsResult.status === 'fulfilled') {
+        setDocuments(docsResult.value);
+      }
+      if (projectsResult.status === 'fulfilled') {
+        setProjects(projectsResult.value);
       }
     }
-    fetchDocs();
-  }, []);
+
+    fetchContextData();
+    return () => {
+      cancelled = true;
+    };
+  }, [authLoading, user]);
 
   const activeSession =
     sessions.find((s) => s.id === activeSessionId) || sessions[0] || null;
@@ -173,7 +256,7 @@ export const ResearchChatWorkspace: React.FC<ResearchChatWorkspaceProps> = ({
       ? documents.find((d) => d.id === selectedDocId) || null
       : null;
   const activeWorkspace = selectedWorkspaceId
-    ? MOCK_PROJECTS.find((p) => p.id === selectedWorkspaceId) || null
+    ? projects.find((p) => p.id === selectedWorkspaceId) || null
     : null;
   const activeMeta =
     RESEARCH_DOMAINS[activeDomain] || RESEARCH_DOMAINS.computer_science_ai;
@@ -239,25 +322,46 @@ export const ResearchChatWorkspace: React.FC<ResearchChatWorkspaceProps> = ({
     window.dispatchEvent(new Event(SESSIONS_SYNC_EVENT));
   };
 
-  const updateActiveSession = (updater: (session: ChatSession) => ChatSession) => {
+  const isTempSessionId = (id: string) => id.startsWith('sess-');
+
+  const updateActiveSession = (
+    updater: (session: ChatSession) => ChatSession,
+    remotePatch?: Partial<
+      Pick<ChatSession, 'title' | 'domain' | 'document_id' | 'workspace_id'>
+    >
+  ) => {
     if (!activeSession) return;
     const next = sessions.map((s) =>
       s.id === activeSession.id ? updater(s) : s
     );
     next.sort((a, b) => (b.updated_at || '').localeCompare(a.updated_at || ''));
     persistSessions(next, activeSession.id);
+
+    if (remotePatch && !isTempSessionId(activeSession.id)) {
+      updateChatSessionApi(activeSession.id, remotePatch).catch(() => {});
+    }
   };
 
-  const handleNewChat = () => {
-    const fresh = createNewSession(
-      activeDomain,
-      selectedDocId,
-      selectedWorkspaceId || null
-    );
-    const next = [fresh, ...sessions];
-    persistSessions(next, fresh.id);
+  const handleNewChat = async () => {
     setChatError(null);
     setShowHistoryDrawer(false);
+    let fresh: ChatSession;
+    try {
+      fresh = await createChatSessionApi({
+        title: 'New Research Session',
+        domain: activeDomain,
+        document_id: selectedDocId,
+        workspace_id: selectedWorkspaceId || null,
+      });
+    } catch {
+      fresh = createNewSession(
+        activeDomain,
+        selectedDocId,
+        selectedWorkspaceId || null
+      );
+    }
+    const next = [fresh, ...sessions];
+    persistSessions(next, fresh.id);
   };
 
   const handleSelectSession = (sessionId: string) => {
@@ -268,11 +372,24 @@ export const ResearchChatWorkspace: React.FC<ResearchChatWorkspaceProps> = ({
     window.dispatchEvent(new Event(SESSIONS_SYNC_EVENT));
   };
 
-  const handleDeleteSession = (sessionId: string, e: React.MouseEvent) => {
+  const handleDeleteSession = async (sessionId: string, e: React.MouseEvent) => {
     e.stopPropagation();
+    if (!isTempSessionId(sessionId)) {
+      deleteChatSessionApi(sessionId).catch(() => {});
+    }
     const remaining = sessions.filter((s) => s.id !== sessionId);
     if (remaining.length === 0) {
-      const fresh = createNewSession(activeDomain, 'all', null);
+      let fresh: ChatSession;
+      try {
+        fresh = await createChatSessionApi({
+          title: 'New Research Session',
+          domain: activeDomain,
+          document_id: 'all',
+          workspace_id: null,
+        });
+      } catch {
+        fresh = createNewSession(activeDomain, 'all', null);
+      }
       persistSessions([fresh], fresh.id);
       return;
     }
@@ -284,6 +401,9 @@ export const ResearchChatWorkspace: React.FC<ResearchChatWorkspaceProps> = ({
   const handleClearConversation = () => {
     if (!activeSession) return;
     setChatError(null);
+    if (!isTempSessionId(activeSession.id)) {
+      clearChatSessionMessagesApi(activeSession.id).catch(() => {});
+    }
     updateActiveSession((s) => ({
       ...s,
       title: 'New Research Session',
@@ -299,17 +419,37 @@ export const ResearchChatWorkspace: React.FC<ResearchChatWorkspaceProps> = ({
 
     setChatError(null);
 
+    let effectiveSessionId = activeSession.id;
     const priorMessages = activeSession.messages;
     const historyPayload: ChatHistoryEntry[] = priorMessages.map((m) => ({
       role: m.sender,
       content: m.content,
     }));
 
+    const isFirstUserMsg = !priorMessages.some((m) => m.sender === 'user');
+    const nextTitle = isFirstUserMsg
+      ? generateSessionTitle(textToSend)
+      : activeSession.title;
+
+    if (isTempSessionId(effectiveSessionId) && user) {
+      try {
+        const created = await createChatSessionApi({
+          title: nextTitle,
+          domain: activeDomain,
+          document_id: selectedDocId,
+          workspace_id: selectedWorkspaceId || null,
+        });
+        effectiveSessionId = created.id;
+      } catch {
+        // Proceed with local temporary session if backend DB session creation fails
+      }
+    }
+
     let workingSessions = sessions;
     if (!isRetry) {
       const userMessage: ChatMessage = {
         id: `user-${Date.now()}`,
-        session_id: activeSession.id,
+        session_id: effectiveSessionId,
         sender: 'user',
         content: textToSend,
         timestamp: new Date().toLocaleTimeString([], {
@@ -321,15 +461,11 @@ export const ResearchChatWorkspace: React.FC<ResearchChatWorkspaceProps> = ({
         workspace_id: selectedWorkspaceId || null,
       };
 
-      const isFirstUserMsg = !priorMessages.some((m) => m.sender === 'user');
-      const nextTitle = isFirstUserMsg
-        ? generateSessionTitle(textToSend)
-        : activeSession.title;
-
       workingSessions = sessions.map((s) =>
         s.id === activeSession.id
           ? {
               ...s,
+              id: effectiveSessionId,
               title: nextTitle,
               messages: [...s.messages, userMessage],
               updated_at: new Date().toISOString(),
@@ -337,8 +473,13 @@ export const ResearchChatWorkspace: React.FC<ResearchChatWorkspaceProps> = ({
           : s
       );
       isUserScrolledUpRef.current = false;
-      persistSessions(workingSessions, activeSession.id);
+      persistSessions(workingSessions, effectiveSessionId);
       if (!customQuery) setInputValue('');
+    } else if (effectiveSessionId !== activeSession.id) {
+      workingSessions = sessions.map((s) =>
+        s.id === activeSession.id ? { ...s, id: effectiveSessionId } : s
+      );
+      persistSessions(workingSessions, effectiveSessionId);
     }
 
     isUserScrolledUpRef.current = false;
@@ -351,12 +492,14 @@ export const ResearchChatWorkspace: React.FC<ResearchChatWorkspaceProps> = ({
         document_id: selectedDocId !== 'all' ? selectedDocId : null,
         workspace_id: activeWorkspace?.id || null,
         workspace_title: activeWorkspace?.title || null,
+        session_id: isTempSessionId(effectiveSessionId) ? null : effectiveSessionId,
+        is_retry: isRetry,
         history: historyPayload,
       });
 
       const assistantMessage: ChatMessage = {
         id: `assistant-${Date.now()}`,
-        session_id: activeSession.id,
+        session_id: effectiveSessionId,
         sender: 'assistant',
         content: data.reply,
         timestamp: new Date().toLocaleTimeString([], {
@@ -387,7 +530,7 @@ export const ResearchChatWorkspace: React.FC<ResearchChatWorkspaceProps> = ({
       const baseSessions = latest.length > 0 ? latest : workingSessions;
       const updated = baseSessions
         .map((s) =>
-          s.id === activeSession.id
+          s.id === effectiveSessionId
             ? {
                 ...s,
                 messages: [...s.messages, assistantMessage],
@@ -397,7 +540,7 @@ export const ResearchChatWorkspace: React.FC<ResearchChatWorkspaceProps> = ({
         )
         .sort((a, b) => (b.updated_at || '').localeCompare(a.updated_at || ''));
 
-      persistSessions(updated, activeSession.id);
+      persistSessions(updated, effectiveSessionId);
     } catch (err) {
       const msg =
         err instanceof Error
@@ -589,7 +732,9 @@ export const ResearchChatWorkspace: React.FC<ResearchChatWorkspaceProps> = ({
               value={activeDomain}
               onChange={(e) => {
                 const nextDom = e.target.value as ResearchDomain;
-                updateActiveSession((s) => ({ ...s, domain: nextDom }));
+                updateActiveSession((s) => ({ ...s, domain: nextDom }), {
+                  domain: nextDom,
+                });
               }}
               className="h-7 bg-surface-subtle border border-border rounded-md px-2 text-[11px] text-ink-primary focus:outline-none focus:border-accent"
             >
@@ -607,7 +752,9 @@ export const ResearchChatWorkspace: React.FC<ResearchChatWorkspaceProps> = ({
                 value={selectedDocId}
                 onChange={(e) => {
                   const nextDoc = e.target.value;
-                  updateActiveSession((s) => ({ ...s, document_id: nextDoc }));
+                  updateActiveSession((s) => ({ ...s, document_id: nextDoc }), {
+                    document_id: nextDoc,
+                  });
                 }}
                 className="h-7 bg-surface-subtle border border-border rounded-md px-2 text-[11px] text-ink-primary focus:outline-none focus:border-accent max-w-[165px] sm:max-w-[210px] truncate"
               >
@@ -632,12 +779,15 @@ export const ResearchChatWorkspace: React.FC<ResearchChatWorkspaceProps> = ({
                   value={selectedWorkspaceId}
                   onChange={(e) => {
                     const nextWs = e.target.value || null;
-                    updateActiveSession((s) => ({ ...s, workspace_id: nextWs }));
+                    updateActiveSession(
+                      (s) => ({ ...s, workspace_id: nextWs }),
+                      { workspace_id: nextWs }
+                    );
                   }}
                   className="h-7 bg-surface-subtle border border-border rounded-md px-2 text-[11px] text-ink-primary focus:outline-none focus:border-accent max-w-[175px] truncate"
                 >
                   <option value="">No Workspace</option>
-                  {MOCK_PROJECTS.map((proj) => (
+                  {projects.map((proj) => (
                     <option key={proj.id} value={proj.id}>
                       {proj.title}
                     </option>
@@ -652,7 +802,9 @@ export const ResearchChatWorkspace: React.FC<ResearchChatWorkspaceProps> = ({
                 <button
                   type="button"
                   onClick={() =>
-                    updateActiveSession((s) => ({ ...s, document_id: 'all' }))
+                    updateActiveSession((s) => ({ ...s, document_id: 'all' }), {
+                      document_id: 'all',
+                    })
                   }
                   aria-label="Clear PDF context"
                   className="hover:text-accent-hover shrink-0"

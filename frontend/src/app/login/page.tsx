@@ -1,51 +1,187 @@
 'use client';
 
-import React, { useState } from 'react';
+import React, { Suspense, useState } from 'react';
 import Link from 'next/link';
-import { useRouter } from 'next/navigation';
-import { BookOpen, LogIn, AlertCircle, LoaderCircle } from 'lucide-react';
-import { supabase } from '@/lib/supabase-browser';
+import { useRouter, useSearchParams } from 'next/navigation';
+import { Lock, Mail, AlertCircle, LogIn, Sparkles, ArrowRight } from 'lucide-react';
+import { createClient, getSupabasePublicConfig } from '@/lib/supabase/client';
+import { Card } from '@/components/ui/Card';
 import { Button } from '@/components/ui/Button';
+import { Badge } from '@/components/ui/Badge';
 
-export default function LoginPage() {
+function LoginFormContent() {
   const router = useRouter();
+  const searchParams = useSearchParams();
+  const redirectTo = searchParams.get('redirectTo') || '/dashboard';
+
+  const { isConfigured } = getSupabasePublicConfig();
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
-  const [error, setError] = useState<string | null>(null);
-  const [loading, setLoading] = useState(false);
+  const [isSubmitting, setIsSubmitting] = useState(false);
+  const [errorMessage, setErrorMessage] = useState<string | null>(null);
 
-  const handleSubmit = async (event: React.FormEvent) => {
-    event.preventDefault();
-    setError(null);
+  const handleLogin = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setErrorMessage(null);
+
+    const cleanEmail = email.trim();
+    if (!cleanEmail || !cleanEmail.includes('@')) {
+      setErrorMessage('Please enter a valid academic or personal email address.');
+      return;
+    }
+    if (password.length < 6) {
+      setErrorMessage('Password must be at least 6 characters.');
+      return;
+    }
+
+    const supabase = createClient();
     if (!supabase) {
-      setError('Supabase is not configured. Add the public Supabase environment variables.');
+      setErrorMessage(
+        'Supabase authentication is not configured. Set NEXT_PUBLIC_SUPABASE_URL and NEXT_PUBLIC_SUPABASE_ANON_KEY in frontend/.env.local.'
+      );
       return;
     }
-    setLoading(true);
-    const { error: signInError } = await supabase.auth.signInWithPassword({ email: email.trim(), password });
-    setLoading(false);
-    if (signInError) {
-      setError(signInError.message);
-      return;
+
+    setIsSubmitting(true);
+    try {
+      const { error } = await supabase.auth.signInWithPassword({
+        email: cleanEmail,
+        password,
+      });
+
+      if (error) {
+        setErrorMessage(error.message || 'Invalid email or password.');
+        return;
+      }
+
+      const safeTarget = redirectTo.startsWith('/') && !redirectTo.startsWith('//')
+        ? redirectTo
+        : '/dashboard';
+      router.push(safeTarget);
+      router.refresh();
+    } catch {
+      setErrorMessage('Unable to reach authentication service. Please try again.');
+    } finally {
+      setIsSubmitting(false);
     }
-    router.replace('/dashboard');
   };
 
   return (
-    <main className="min-h-screen flex items-center justify-center px-4 py-10 bg-canvas">
-      <div className="w-full max-w-md bg-surface border border-border rounded-2xl p-6 shadow-popover">
-        <div className="flex items-center gap-3 mb-6">
-          <div className="w-10 h-10 rounded-xl bg-accent text-white flex items-center justify-center"><BookOpen className="w-5 h-5" /></div>
-          <div><h1 className="text-lg font-semibold text-ink-primary">Sign in to ResearchMind</h1><p className="text-xs text-ink-secondary">Continue to your academic workspace</p></div>
+    <div className="min-h-[calc(100vh-3.5rem)] flex items-center justify-center px-4 py-10">
+      <div className="w-full max-w-md space-y-5">
+        <div className="text-center space-y-2">
+          <div className="inline-flex items-center justify-center w-11 h-11 rounded-xl bg-accent text-white shadow-subtle mx-auto">
+            <Sparkles className="w-5 h-5" />
+          </div>
+          <div>
+            <Badge variant="accent">Secure Researcher Access</Badge>
+          </div>
+          <h1 className="text-2xl font-semibold text-ink-primary tracking-tight">
+            Sign in to ResearchMind AI
+          </h1>
+          <p className="text-xs text-ink-secondary">
+            Access your private research workspaces, PDF library, and grounded AI assistant.
+          </p>
         </div>
-        {error && <div role="alert" className="mb-4 flex gap-2 rounded-lg border border-status-dangerBorder bg-status-dangerBg p-3 text-xs text-status-danger"><AlertCircle className="w-4 h-4 shrink-0" />{error}</div>}
-        <form onSubmit={handleSubmit} className="space-y-4">
-          <div className="space-y-1.5"><label htmlFor="login-email" className="text-xs font-medium">Email</label><input id="login-email" type="email" autoComplete="email" required value={email} onChange={(e) => setEmail(e.target.value)} className="w-full h-10 px-3 bg-surface-subtle border border-border rounded-lg text-sm" /></div>
-          <div className="space-y-1.5"><label htmlFor="login-password" className="text-xs font-medium">Password</label><input id="login-password" type="password" autoComplete="current-password" required value={password} onChange={(e) => setPassword(e.target.value)} className="w-full h-10 px-3 bg-surface-subtle border border-border rounded-lg text-sm" /></div>
-          <Button type="submit" variant="primary" size="lg" disabled={loading} className="w-full">{loading ? <LoaderCircle className="w-4 h-4 animate-spin" /> : <LogIn className="w-4 h-4" />}Sign in</Button>
-        </form>
-        <p className="mt-5 text-center text-xs text-ink-secondary">New to ResearchMind? <Link href="/register" className="text-accent font-medium">Create an account</Link></p>
+
+        <Card className="p-6 space-y-4">
+          {!isConfigured && (
+            <div className="p-3 rounded-lg border border-amber-300 bg-amber-50 text-[11px] text-amber-900 space-y-1">
+              <p className="font-semibold">Supabase Configuration Required</p>
+              <p>
+                Add <code>NEXT_PUBLIC_SUPABASE_URL</code> and{' '}
+                <code>NEXT_PUBLIC_SUPABASE_ANON_KEY</code> to <code>frontend/.env.local</code> to enable login.
+              </p>
+            </div>
+          )}
+
+          {errorMessage && (
+            <div
+              role="alert"
+              className="p-3 rounded-lg border border-status-errorBorder bg-status-errorBg text-xs text-status-error flex items-start gap-2"
+            >
+              <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+              <span>{errorMessage}</span>
+            </div>
+          )}
+
+          <form onSubmit={handleLogin} className="space-y-4 text-xs" noValidate>
+            <div className="space-y-1.5">
+              <label htmlFor="login-email" className="font-medium text-ink-primary block">
+                Email Address
+              </label>
+              <div className="relative">
+                <Mail className="w-3.5 h-3.5 text-ink-muted absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                <input
+                  id="login-email"
+                  type="email"
+                  autoComplete="email"
+                  required
+                  value={email}
+                  onChange={(e) => setEmail(e.target.value)}
+                  placeholder="researcher@university.edu"
+                  className="w-full h-9 pl-9 pr-3 bg-surface-subtle border border-border rounded-lg text-xs text-ink-primary placeholder:text-ink-muted focus:outline-none focus:bg-surface focus:border-accent"
+                />
+              </div>
+            </div>
+
+            <div className="space-y-1.5">
+              <label htmlFor="login-password" className="font-medium text-ink-primary block">
+                Password
+              </label>
+              <div className="relative">
+                <Lock className="w-3.5 h-3.5 text-ink-muted absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                <input
+                  id="login-password"
+                  type="password"
+                  autoComplete="current-password"
+                  required
+                  value={password}
+                  onChange={(e) => setPassword(e.target.value)}
+                  placeholder="Enter your password"
+                  className="w-full h-9 pl-9 pr-3 bg-surface-subtle border border-border rounded-lg text-xs text-ink-primary placeholder:text-ink-muted focus:outline-none focus:bg-surface focus:border-accent"
+                />
+              </div>
+            </div>
+
+            <Button
+              type="submit"
+              variant="primary"
+              size="lg"
+              disabled={isSubmitting}
+              className="w-full justify-center"
+            >
+              <LogIn className="w-3.5 h-3.5" />
+              <span>{isSubmitting ? 'Signing in...' : 'Sign In'}</span>
+            </Button>
+          </form>
+
+          <div className="pt-3 border-t border-border text-center text-xs text-ink-secondary">
+            New to ResearchMind AI?{' '}
+            <Link
+              href="/register"
+              className="font-semibold text-accent hover:text-accent-hover inline-flex items-center gap-0.5"
+            >
+              <span>Create an account</span>
+              <ArrowRight className="w-3 h-3" />
+            </Link>
+          </div>
+        </Card>
       </div>
-    </main>
+    </div>
+  );
+}
+
+export default function LoginPage() {
+  return (
+    <Suspense
+      fallback={
+        <div className="min-h-[calc(100vh-3.5rem)] flex items-center justify-center text-xs text-ink-secondary">
+          Loading sign-in...
+        </div>
+      }
+    >
+      <LoginFormContent />
+    </Suspense>
   );
 }

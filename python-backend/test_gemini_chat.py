@@ -326,14 +326,37 @@ async def test_pdf_grounding_selected_doc_and_prompt_injection():
 
 
 async def test_fastapi_chat_endpoint_integration():
+    from fastapi import HTTPException
+    from services.auth import AuthenticatedUser, get_current_user
+
     original_service = research_router.chat_researcher
+
+    class _MissingDocSupabaseRepo:
+        def get_relevant_context(self, user, doc_id, query, *args, **kwargs):
+            raise HTTPException(status_code=404, detail=f"Document '{doc_id}' not found.")
+
     try:
+        transport = ASGITransport(app=backend_main.app)
+        async with AsyncClient(transport=transport, base_url="http://test") as client:
+            # 0. Unauthenticated request returns 401
+            r401 = await client.post(
+                "/api/research/chat",
+                json={"message": "Explain backpropagation", "domain": "computer_science_ai"},
+            )
+            assert r401.status_code == 401, r401.text
+
+        backend_main.app.dependency_overrides[get_current_user] = lambda: AuthenticatedUser(
+            id="00000000-0000-0000-0000-000000000010",
+            email="gemini-test@example.com",
+        )
+
         # 1. Missing API key -> HTTP 503 (never returns fake AI text)
         unconfigured_ai = GeminiResearcherService(api_key="")
         research_router.chat_researcher = ChatResearcherService(
-            aggregator=FakeAggregator(), ai_service=unconfigured_ai
+            aggregator=FakeAggregator(),
+            ai_service=unconfigured_ai,
+            supabase_repo=_MissingDocSupabaseRepo(),
         )
-        transport = ASGITransport(app=backend_main.app)
         async with AsyncClient(transport=transport, base_url="http://test") as client:
             r503 = await client.post(
                 "/api/research/chat",
@@ -358,6 +381,7 @@ async def test_fastapi_chat_endpoint_integration():
                 ai_service=GeminiResearcherService(
                     api_key="AIzaTest", model_name="gemini-2.5-flash", client=fake_client
                 ),
+                supabase_repo=_MissingDocSupabaseRepo(),
             )
             r200 = await client.post(
                 "/api/research/chat",
@@ -386,6 +410,7 @@ async def test_fastapi_chat_endpoint_integration():
             )
             assert r404.status_code == 404
     finally:
+        backend_main.app.dependency_overrides.pop(get_current_user, None)
         research_router.chat_researcher = original_service
 
     print("[PASS] FastAPI /api/research/chat endpoint integration (503, 200, 404)")

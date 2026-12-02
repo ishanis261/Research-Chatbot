@@ -7,16 +7,21 @@ Orchestrates:
 4. Real AI synthesis via GeminiResearcherService (google-genai)
 """
 
+import asyncio
 import re
 from typing import Any, Dict, List, Optional
 
+from fastapi import HTTPException
+
 from services.aggregator import AcademicAggregator
+from services.auth import AuthenticatedUser
 from services.doc_store import DocumentStore, document_store as default_doc_store
 from services.gemini_researcher import (
     GeminiResearcherService,
     ResearchContext,
 )
 from services.models import Author, ChatCitation, ChatResponse, NormalizedPaper
+from services.supabase_store import SupabaseRepository, supabase_store as default_supabase_store
 
 
 class DocumentNotFoundError(Exception):
@@ -49,10 +54,12 @@ class ChatResearcherService:
         aggregator: Optional[AcademicAggregator] = None,
         ai_service: Optional[GeminiResearcherService] = None,
         doc_store: Optional[DocumentStore] = None,
+        supabase_repo: Optional[SupabaseRepository] = None,
     ):
         self.aggregator = aggregator or AcademicAggregator()
         self.ai_service = ai_service or GeminiResearcherService()
         self.doc_store = doc_store or default_doc_store
+        self.supabase_repo = supabase_repo or default_supabase_store
 
     def parse_intent_and_filters(self, prompt: str) -> Dict[str, Any]:
         """
@@ -271,10 +278,12 @@ class ChatResearcherService:
         history: Optional[List[Dict[str, str]]] = None,
         workspace_id: Optional[str] = None,
         workspace_title: Optional[str] = None,
+        current_user: Optional[AuthenticatedUser] = None,
     ) -> ChatResponse:
         """
         Coordinates research inquiry:
-        1. If document_id is explicitly selected, retrieves relevant PDF chunks and grounds Gemini in them.
+        1. If document_id is explicitly selected, retrieves relevant PDF chunks and grounds Gemini in them
+           (enforcing Supabase ownership when an authenticated user is present).
         2. Otherwise, checks whether scholarly retrieval is warranted; if so, fetches deduplicated papers via AcademicAggregator.
         3. Generates the final academic answer via GeminiResearcherService.
         """
@@ -282,15 +291,33 @@ class ChatResearcherService:
 
         # --- Branch 1: Selected Uploaded PDF Document ---
         if document_id and document_id.strip():
-            doc_ctx = self.doc_store.get_relevant_context(
-                doc_id=document_id.strip(),
-                query=message,
-                top_k=5,
-                max_total_chars=6000,
-            )
+            target_doc_id = document_id.strip()
+            if current_user is not None:
+                try:
+                    doc_ctx = await asyncio.to_thread(
+                        self.supabase_repo.get_relevant_context,
+                        current_user,
+                        target_doc_id,
+                        message,
+                        5,
+                        6000,
+                    )
+                except HTTPException as exc:
+                    if exc.status_code == 404:
+                        raise DocumentNotFoundError(
+                            f"Uploaded document '{target_doc_id}' was not found."
+                        ) from exc
+                    raise
+            else:
+                doc_ctx = self.doc_store.get_relevant_context(
+                    doc_id=target_doc_id,
+                    query=message,
+                    top_k=5,
+                    max_total_chars=6000,
+                )
             if not doc_ctx:
                 raise DocumentNotFoundError(
-                    f"Uploaded document '{document_id}' was not found."
+                    f"Uploaded document '{target_doc_id}' was not found."
                 )
 
             target_doc = doc_ctx["document"]

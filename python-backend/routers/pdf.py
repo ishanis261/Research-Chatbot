@@ -1,28 +1,25 @@
 """
-Hardened PDF Upload, Structural Parsing & Document Q&A Router for ResearchMind AI.
-Enforces upload size streaming caps, magic-byte validation, page limits,
-filename sanitization, parser timeouts, rate limits, and safe error responses.
+Authenticated & Hardened PDF Upload, Structural Parsing & Private Storage Router.
+Enforces JWT auth, ownership verification, streaming size limits, PDF magic-byte
+checks, page limits, parser timeouts, rate limits, and private Supabase Storage.
 """
 
 import asyncio
 import logging
 import os
-import re
-import uuid
 from typing import Any, Dict, List, Optional
 
 from fastapi import APIRouter, Body, Depends, File, Form, HTTPException, Path, UploadFile
 
-from services.doc_store import document_store
+from services.auth import AuthenticatedUser, get_current_user
 from services.pdf_parser import AcademicPDFParser, PDFSecurityError
 from services.rate_limiter import rate_limit_dependency
 from services.security import (
     is_valid_pdf_signature,
     log_sanitized_error,
     sanitize_upload_filename,
-    AuthenticatedSupabaseUser,
 )
-from services.auth import require_supabase_user
+from services.supabase_store import ALLOWED_DOMAINS, supabase_store
 
 logger = logging.getLogger("researchmind.pdf")
 
@@ -38,15 +35,6 @@ ALLOWED_PDF_CONTENT_TYPES = {
     "application/x-pdf",
     "application/octet-stream",
     "binary/octet-stream",
-}
-ALLOWED_DOMAINS = {
-    "engineering",
-    "medical_healthcare",
-    "biotechnology",
-    "computer_science_ai",
-    "agriculture",
-    "science_environment",
-    "social_sciences_humanities",
 }
 
 
@@ -121,11 +109,12 @@ async def parse_academic_pdf(
     file: UploadFile = File(...),
     workspace_id: Optional[str] = Form(None),
     domain: Optional[str] = Form(None),
-    user: AuthenticatedSupabaseUser = Depends(require_supabase_user),
+    user: AuthenticatedUser = Depends(get_current_user),
     _: None = Depends(rate_limit_dependency("pdf_upload")),
 ) -> Dict[str, Any]:
     """
-    Validates, parses, and indexes an uploaded academic PDF safely using PyMuPDF.
+    Validates, parses, and stores an uploaded PDF into the authenticated user's
+    private Supabase Storage folder and RLS-protected PostgreSQL tables.
     """
     raw_filename = (file.filename or "").strip()
     if not raw_filename.lower().endswith(".pdf"):
@@ -171,83 +160,66 @@ async def parse_academic_pdf(
     if clean_domain not in ALLOWED_DOMAINS:
         clean_domain = "medical_healthcare"
 
-    clean_workspace = re.sub(r"[^A-Za-z0-9._-]", "", (workspace_id or "").strip())[:64] or "ws-med-01"
-
-    parsed_result["id"] = f"doc-{uuid.uuid4().hex[:12]}"
-    parsed_result["user_id"] = user.user_id
-    parsed_result["filename"] = safe_filename
-    parsed_result["size_bytes"] = len(content)
-    parsed_result["domain"] = clean_domain
-    parsed_result["workspace_id"] = clean_workspace
-    parsed_result["is_private"] = True
-
-    try:
-        saved_doc = document_store.save(parsed_result)
-        return saved_doc
-    except Exception as exc:
-        log_sanitized_error(logger, f"Failed to persist parsed PDF '{safe_filename}'", exc, level=logging.ERROR)
-        raise HTTPException(
-            status_code=500,
-            detail="PDF was parsed, but saving it to the document store failed. Please retry.",
-        )
+    return await asyncio.to_thread(
+        supabase_store.upload_and_index_pdf,
+        user,
+        safe_filename,
+        content,
+        parsed_result,
+        clean_domain,
+        workspace_id,
+    )
 
 
 @router.get("/documents")
 async def list_documents(
     workspace_id: Optional[str] = None,
-    user: AuthenticatedSupabaseUser = Depends(require_supabase_user),
+    user: AuthenticatedUser = Depends(get_current_user),
 ) -> List[Dict[str, Any]]:
-    """Lists only parsed documents owned by the authenticated user."""
-    docs = document_store.get_all(workspace_id=workspace_id)
-    return [doc for doc in docs if doc.get("user_id") in (None, user.user_id)]
+    """Lists all parsed and indexed documents owned by the authenticated user."""
+    return await asyncio.to_thread(supabase_store.list_user_documents, user, workspace_id)
 
 
 @router.get("/documents/{doc_id}")
 async def get_document(
     doc_id: str = Path(..., description="Document identifier"),
-    user: AuthenticatedSupabaseUser = Depends(require_supabase_user),
+    user: AuthenticatedUser = Depends(get_current_user),
 ) -> Dict[str, Any]:
-    """Retrieves document metadata only when owned by the authenticated user."""
-    doc = document_store.get_by_id(doc_id)
-    if not doc:
-        raise HTTPException(status_code=404, detail=f"Document '{doc_id}' not found.")
-    if doc.get("user_id") not in (None, user.user_id):
-        raise HTTPException(status_code=403, detail="You do not have access to this document.")
-    return doc
+    """Retrieves metadata and summary details for a user-owned document."""
+    return await asyncio.to_thread(supabase_store.get_user_document, user, doc_id)
+
+
+@router.get("/documents/{doc_id}/download-url")
+async def get_document_download_url(
+    doc_id: str = Path(..., description="Document identifier"),
+    user: AuthenticatedUser = Depends(get_current_user),
+) -> Dict[str, Any]:
+    """Generates a short-lived signed URL for a user's private stored PDF."""
+    return await asyncio.to_thread(supabase_store.get_document_signed_url, user, doc_id)
 
 
 @router.post("/documents/{doc_id}/ask")
 async def ask_document_question(
     doc_id: str = Path(..., description="Document identifier"),
     payload: Dict[str, str] = Body(...),
-    user: AuthenticatedSupabaseUser = Depends(require_supabase_user),
+    user: AuthenticatedUser = Depends(get_current_user),
     _: None = Depends(rate_limit_dependency("pdf_ask")),
 ) -> Dict[str, Any]:
-    """Answers questions from a document owned by the authenticated user."""
-    doc = document_store.get_by_id(doc_id)
-    if not doc:
-        raise HTTPException(status_code=404, detail="Selected document was not found.")
-    if doc.get("user_id") not in (None, user.user_id):
-        raise HTTPException(status_code=403, detail="You do not have access to this document.")
-
+    """
+    Answers user questions grounded in the authenticated user's uploaded PDF chunks.
+    """
     question = (payload.get("question") or "").strip()
     if not question:
         raise HTTPException(status_code=400, detail="Question cannot be empty.")
-    if len(question) > 8000:
-        raise HTTPException(status_code=400, detail="Question is too long.")
-    return document_store.answer_question(doc_id, question)
+
+    return await asyncio.to_thread(supabase_store.answer_document_question, user, doc_id, question)
 
 
 @router.delete("/documents/{doc_id}")
 async def delete_document(
     doc_id: str = Path(...),
-    user: AuthenticatedSupabaseUser = Depends(require_supabase_user),
+    user: AuthenticatedUser = Depends(get_current_user),
 ) -> Dict[str, Any]:
-    doc = document_store.get_by_id(doc_id)
-    if not doc:
-        raise HTTPException(status_code=404, detail="Document not found.")
-    if doc.get("user_id") not in (None, user.user_id):
-        raise HTTPException(status_code=403, detail="You do not have access to this document.")
-    if not document_store.delete(doc_id):
-        raise HTTPException(status_code=404, detail="Document not found.")
+    """Deletes a user-owned document from private Storage and PostgreSQL."""
+    await asyncio.to_thread(supabase_store.delete_user_document, user, doc_id)
     return {"status": "deleted", "id": doc_id}

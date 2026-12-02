@@ -109,3 +109,13 @@ export function saveActiveSessionId(sessionId: string): void {
     // Ignore storage issues safely
   }
 }
+
+export function clearStoredChatSessions(): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage.removeItem(STORAGE_KEY);
+    window.localStorage.removeItem(ACTIVE_SESSION_KEY);
+  } catch {
+    // Ignore storage issues safely
+  }
+}

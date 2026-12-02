@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   User,
   ShieldCheck,
@@ -8,8 +8,12 @@ import {
   Save,
   Lock,
   SlidersHorizontal,
+  Upload,
+  AlertCircle,
 } from 'lucide-react';
 import { useAuthProfile } from '@/components/auth/AuthProfileProvider';
+import { sanitizeExternalUrl } from '@/lib/url-safety';
+import { getUserInitials } from '@/lib/user-profile';
 import { DOMAIN_LIST } from '@/lib/domains';
 import { ResearchDomain } from '@/lib/types';
 import { Card } from '@/components/ui/Card';
@@ -21,11 +25,17 @@ export default function SettingsPage() {
     profile,
     updateProfile,
     updatePreferences,
+    uploadAvatar,
     preferences,
   } = useAuthProfile();
+  const avatarInputRef = useRef<HTMLInputElement>(null);
+
   const [fullName, setFullName] = useState(profile?.full_name || '');
   const [email, setEmail] = useState(profile?.email || '');
   const [institution, setInstitution] = useState(profile?.institution || '');
+  const [academicRole, setAcademicRole] = useState(
+    profile?.academic_role || profile?.role || 'Researcher'
+  );
   const [primaryDomain, setPrimaryDomain] = useState<ResearchDomain>(
     profile?.primary_domain || 'computer_science_ai'
   );
@@ -36,6 +46,8 @@ export default function SettingsPage() {
     preferences?.enforceDoiChecks ?? true
   );
   const [savedSuccess, setSavedSuccess] = useState(false);
+  const [isSaving, setIsSaving] = useState(false);
+  const [isUploadingAvatar, setIsUploadingAvatar] = useState(false);
   const [username, setUsername] = useState(profile?.username || '');
   const [avatarUrl, setAvatarUrl] = useState(profile?.avatar_url || '');
   const [researchInterests, setResearchInterests] = useState(
@@ -46,10 +58,11 @@ export default function SettingsPage() {
 
   useEffect(() => {
     if (profile) {
-      setFullName(profile.full_name);
-      setEmail(profile.email);
-      setInstitution(profile.institution);
-      setPrimaryDomain(profile.primary_domain);
+      setFullName(profile.full_name || '');
+      setEmail(profile.email || '');
+      setInstitution(profile.institution || '');
+      setAcademicRole(profile.academic_role || profile.role || 'Researcher');
+      setPrimaryDomain(profile.primary_domain || 'computer_science_ai');
       setUsername(profile.username || '');
       setAvatarUrl(profile.avatar_url || '');
       setResearchInterests((profile.research_interests || []).join(', '));
@@ -61,35 +74,89 @@ export default function SettingsPage() {
     }
   }, [profile, preferences]);
 
+  const handleAvatarUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    setSaveError(null);
+    if (!['image/png', 'image/jpeg', 'image/jpg', 'image/webp'].includes(file.type)) {
+      setSaveError('Please select a PNG, JPEG, or WebP image for your profile picture.');
+      return;
+    }
+    if (file.size > 2 * 1024 * 1024) {
+      setSaveError('Profile picture must be 2 MB or smaller.');
+      return;
+    }
+    setIsUploadingAvatar(true);
+    try {
+      const updated = await uploadAvatar(file);
+      setAvatarUrl(updated.avatar_url || '');
+      setSavedSuccess(true);
+      setTimeout(() => setSavedSuccess(false), 2500);
+    } catch (err) {
+      setSaveError(
+        err instanceof Error ? err.message : 'Unable to upload profile picture.'
+      );
+    } finally {
+      setIsUploadingAvatar(false);
+    }
+  };
+
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
     setSaveError(null);
     const cleanUsername = username.trim().toLowerCase();
-    if (cleanUsername && !/^[a-z0-9][a-z0-9._-]{2,31}$/.test(cleanUsername)) {
-      setSaveError('Username must be 3–32 characters and use only lowercase letters, numbers, dots, underscores, or hyphens.');
+    if (cleanUsername && !/^[a-zA-Z0-9_]{3,30}$/.test(cleanUsername)) {
+      setSaveError(
+        'Username must be 3–30 characters and use only letters, numbers, or underscores.'
+      );
       return;
     }
 
+    const cleanAvatar = avatarUrl.trim();
+    if (cleanAvatar && !cleanAvatar.toLowerCase().startsWith('https://')) {
+      setSaveError('Profile picture URL must start with https://');
+      return;
+    }
+
+    setIsSaving(true);
     try {
       const updatedProfile = await updateProfile({
         full_name: fullName.trim(),
-        username: cleanUsername || undefined,
+        username: cleanUsername || '',
         institution: institution.trim(),
+        academic_role: academicRole.trim() || 'Researcher',
         primary_domain: primaryDomain,
-        avatar_url: avatarUrl.trim() || undefined,
-        research_interests: researchInterests.split(',').map((item) => item.trim()).filter(Boolean),
+        avatar_url: cleanAvatar || null,
+        research_interests: researchInterests
+          .split(',')
+          .map((item) => item.trim())
+          .filter(Boolean),
         biography: biography.trim(),
       });
       await updatePreferences({ privateByDefault, enforceDoiChecks });
-      setFullName(updatedProfile.full_name);
-      setInstitution(updatedProfile.institution);
+      setFullName(updatedProfile.full_name || '');
+      setUsername(updatedProfile.username || '');
+      setInstitution(updatedProfile.institution || '');
+      setAcademicRole(updatedProfile.academic_role || updatedProfile.role || 'Researcher');
       setPrimaryDomain(updatedProfile.primary_domain);
+      setAvatarUrl(updatedProfile.avatar_url || '');
       setSavedSuccess(true);
       setTimeout(() => setSavedSuccess(false), 2500);
     } catch (error) {
-      setSaveError(error instanceof Error ? error.message : 'Unable to save profile changes.');
+      setSaveError(
+        error instanceof Error ? error.message : 'Unable to save profile changes.'
+      );
+    } finally {
+      setIsSaving(false);
     }
   };
+
+  const safePreviewAvatar = sanitizeExternalUrl(avatarUrl, { allowHttp: false });
+  const parsedInterests = researchInterests
+    .split(',')
+    .map((item) => item.trim())
+    .filter(Boolean);
 
   return (
     <div className="max-w-5xl mx-auto px-4 sm:px-6 py-7 space-y-6">
@@ -134,8 +201,8 @@ export default function SettingsPage() {
                 id="settings-email"
                 type="email"
                 value={email}
-                onChange={(e) => setEmail(e.target.value)}
-                className="w-full h-9 px-3 bg-surface-subtle border border-border rounded-lg text-xs text-ink-primary focus:outline-none focus:bg-surface focus:border-accent"
+                readOnly
+                className="w-full h-9 px-3 bg-surface-muted border border-border rounded-lg text-xs text-ink-secondary cursor-not-allowed focus:outline-none"
               />
             </div>
 
@@ -148,6 +215,21 @@ export default function SettingsPage() {
                 type="text"
                 value={institution}
                 onChange={(e) => setInstitution(e.target.value)}
+                placeholder="University or Laboratory"
+                className="w-full h-9 px-3 bg-surface-subtle border border-border rounded-lg text-xs text-ink-primary focus:outline-none focus:bg-surface focus:border-accent"
+              />
+            </div>
+
+            <div className="space-y-1.5">
+              <label htmlFor="settings-role" className="font-medium text-ink-primary block">
+                Academic Role
+              </label>
+              <input
+                id="settings-role"
+                type="text"
+                value={academicRole}
+                onChange={(e) => setAcademicRole(e.target.value)}
+                placeholder="e.g. PhD Candidate, Principal Investigator"
                 className="w-full h-9 px-3 bg-surface-subtle border border-border rounded-lg text-xs text-ink-primary focus:outline-none focus:bg-surface focus:border-accent"
               />
             </div>
@@ -179,37 +261,83 @@ export default function SettingsPage() {
                 type="text"
                 value={username}
                 onChange={(e) => setUsername(e.target.value)}
+                placeholder="researcher_handle"
                 className="w-full h-9 px-3 bg-surface-subtle border border-border rounded-lg text-xs text-ink-primary focus:outline-none focus:bg-surface focus:border-accent"
               />
             </div>
 
-            <div className="space-y-1.5">
+            <div className="space-y-1.5 md:col-span-2">
               <label htmlFor="settings-avatar" className="font-medium text-ink-primary block">
-                Profile Picture URL
+                Profile Picture
               </label>
-              <input
-                id="settings-avatar"
-                type="url"
-                value={avatarUrl}
-                onChange={(e) => setAvatarUrl(e.target.value)}
-                className="w-full h-9 px-3 bg-surface-subtle border border-border rounded-lg text-xs text-ink-primary focus:outline-none focus:bg-surface focus:border-accent"
-              />
+              <div className="flex flex-col sm:flex-row sm:items-center gap-3">
+                {safePreviewAvatar ? (
+                  <img
+                    src={safePreviewAvatar}
+                    alt={fullName || 'Profile'}
+                    className="w-11 h-11 rounded-full object-cover border border-border shrink-0"
+                  />
+                ) : (
+                  <div className="w-11 h-11 rounded-full bg-accent-soft border border-accent-border text-accent flex items-center justify-center text-xs font-semibold shrink-0">
+                    {getUserInitials(fullName)}
+                  </div>
+                )}
+                <input
+                  id="settings-avatar"
+                  type="url"
+                  value={avatarUrl}
+                  onChange={(e) => setAvatarUrl(e.target.value)}
+                  placeholder="https://... or upload an image"
+                  className="flex-1 h-9 px-3 bg-surface-subtle border border-border rounded-lg text-xs text-ink-primary focus:outline-none focus:bg-surface focus:border-accent"
+                />
+                <input
+                  ref={avatarInputRef}
+                  type="file"
+                  accept="image/png,image/jpeg,image/webp"
+                  onChange={handleAvatarUpload}
+                  className="hidden"
+                />
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  disabled={isUploadingAvatar}
+                  onClick={() => avatarInputRef.current?.click()}
+                  className="shrink-0"
+                >
+                  <Upload className="w-3.5 h-3.5" />
+                  <span>{isUploadingAvatar ? 'Uploading...' : 'Upload Photo'}</span>
+                </Button>
+              </div>
             </div>
 
-            <div className="space-y-1.5">
+            <div className="space-y-1.5 md:col-span-2">
               <label htmlFor="settings-research-interests" className="font-medium text-ink-primary block">
-                Research Interests
+                Research Interests (comma-separated)
               </label>
               <input
                 id="settings-research-interests"
                 type="text"
                 value={researchInterests}
                 onChange={(e) => setResearchInterests(e.target.value)}
+                placeholder="e.g. Sparse Attention, Clinical NLP, Bioinformatics"
                 className="w-full h-9 px-3 bg-surface-subtle border border-border rounded-lg text-xs text-ink-primary focus:outline-none focus:bg-surface focus:border-accent"
               />
+              {parsedInterests.length > 0 && (
+                <div className="flex flex-wrap gap-1.5 pt-1">
+                  {parsedInterests.map((tag, idx) => (
+                    <span
+                      key={idx}
+                      className="text-[10px] font-medium px-2 py-0.5 rounded-md bg-accent-soft text-accent border border-accent-border"
+                    >
+                      {tag}
+                    </span>
+                  ))}
+                </div>
+              )}
             </div>
 
-            <div className="space-y-1.5">
+            <div className="space-y-1.5 md:col-span-2">
               <label htmlFor="settings-biography" className="font-medium text-ink-primary block">
                 Biography
               </label>
@@ -217,7 +345,8 @@ export default function SettingsPage() {
                 id="settings-biography"
                 value={biography}
                 onChange={(e) => setBiography(e.target.value)}
-                className="w-full h-20 px-3 bg-surface-subtle border border-border rounded-lg text-xs text-ink-primary focus:outline-none focus:bg-surface focus:border-accent resize-none"
+                placeholder="Brief academic biography, methodology focus, or lab background..."
+                className="w-full h-20 p-3 bg-surface-subtle border border-border rounded-lg text-xs text-ink-primary focus:outline-none focus:bg-surface focus:border-accent resize-none"
               />
             </div>
           </div>
@@ -351,15 +480,19 @@ export default function SettingsPage() {
               Profile changes are saved to Supabase and sync immediately across pages.
             </span>
           )}
-          <Button type="submit" variant="primary" size="md">
+          <Button type="submit" variant="primary" size="md" disabled={isSaving}>
             <Save className="w-3.5 h-3.5" />
-            Save Preferences
+            {isSaving ? 'Saving...' : 'Save Preferences'}
           </Button>
         </div>
 
         {saveError && (
-          <div className="mt-4 text-sm text-status-error">
-            {saveError}
+          <div
+            role="alert"
+            className="p-3 rounded-lg border border-status-errorBorder bg-status-errorBg text-xs text-status-error flex items-center gap-2"
+          >
+            <AlertCircle className="w-4 h-4 shrink-0" />
+            <span>{saveError}</span>
           </div>
         )}
       </form>

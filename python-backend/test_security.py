@@ -21,14 +21,13 @@ from services.aggregator import AcademicAggregator
 from services.crossref_client import CrossrefClient
 from services.gemini_researcher import GeminiResearcherService
 from services.rate_limiter import rate_limiter
+from services.auth import AuthenticatedUser, get_current_user
 from services.security import (
-    AuthenticatedSupabaseUser,
     is_valid_pdf_signature,
     parse_cors_origins,
     redact_sensitive_text,
     sanitize_upload_filename,
 )
-from services.auth import require_supabase_user
 
 
 def _make_pdf_bytes(num_pages: int = 1, text: str = "Academic PDF test content.") -> bytes:
@@ -93,10 +92,36 @@ async def test_pdf_upload_security():
     old_rl = os.environ.get("RATE_LIMIT_PDF_UPLOAD_PER_MIN")
     os.environ["RATE_LIMIT_PDF_UPLOAD_PER_MIN"] = "50"
 
+    orig_pdf_store = pdf_router.supabase_store
+
+    class _StubPdfStore:
+        def __init__(self):
+            self.docs = {}
+
+        def upload_and_index_pdf(self, user, safe_filename, content, parsed_result, domain, workspace_id):
+            doc_id = f"doc-{len(self.docs) + 1}"
+            item = {
+                "id": doc_id,
+                "user_id": user.id,
+                "filename": safe_filename,
+                "domain": domain,
+                "workspace_id": workspace_id,
+                "pages": parsed_result.get("pages", 1),
+                "total_pages": parsed_result.get("total_pages", 1),
+                "chunk_count": parsed_result.get("chunk_count", 0),
+                "executive_summary": parsed_result.get("executive_summary", ""),
+            }
+            self.docs[doc_id] = item
+            return item
+
+        def delete_user_document(self, user, doc_id):
+            self.docs.pop(doc_id, None)
+
+    pdf_router.supabase_store = _StubPdfStore()
     transport = ASGITransport(app=backend_main.app)
     uploaded_ids = []
-    backend_main.app.dependency_overrides[require_supabase_user] = lambda: AuthenticatedSupabaseUser(
-        user_id="00000000-0000-0000-0000-000000000001",
+    backend_main.app.dependency_overrides[get_current_user] = lambda: AuthenticatedUser(
+        id="00000000-0000-0000-0000-000000000001",
         email="security-test@example.com",
     )
     try:
@@ -168,7 +193,8 @@ async def test_pdf_upload_security():
             for did in uploaded_ids:
                 await client.delete(f"/pdf/documents/{did}")
     finally:
-        backend_main.app.dependency_overrides.pop(require_supabase_user, None)
+        pdf_router.supabase_store = orig_pdf_store
+        backend_main.app.dependency_overrides.pop(get_current_user, None)
         rate_limiter.clear()
         if old_mb is None:
             os.environ.pop("MAX_PDF_UPLOAD_MB", None)
@@ -218,8 +244,8 @@ async def test_rate_limiting():
     )
 
     transport = ASGITransport(app=backend_main.app)
-    backend_main.app.dependency_overrides[require_supabase_user] = lambda: AuthenticatedSupabaseUser(
-        user_id="00000000-0000-0000-0000-000000000002",
+    backend_main.app.dependency_overrides[get_current_user] = lambda: AuthenticatedUser(
+        id="00000000-0000-0000-0000-000000000002",
         email="rate-test@example.com",
     )
     try:
@@ -250,6 +276,7 @@ async def test_rate_limiting():
             assert c2.status_code == 200
             assert c3.status_code == 429
     finally:
+        backend_main.app.dependency_overrides.pop(get_current_user, None)
         rate_limiter.clear()
         verify_router.discovery_service.verify_doi = orig_verify
         research_router.chat_researcher = orig_chat
@@ -282,6 +309,10 @@ async def test_safe_error_handling_and_redaction():
 
     pdf_router.parser.parse_pdf_bytes = exploding_parser
     rate_limiter.clear()
+    backend_main.app.dependency_overrides[get_current_user] = lambda: AuthenticatedUser(
+        id="00000000-0000-0000-0000-000000000003",
+        email="error-test@example.com",
+    )
     transport = ASGITransport(app=backend_main.app)
     try:
         async with AsyncClient(transport=transport, base_url="http://test") as client:
@@ -295,6 +326,7 @@ async def test_safe_error_handling_and_redaction():
             assert "C:\\secret" not in body
             assert "Traceback" not in body
     finally:
+        backend_main.app.dependency_overrides.pop(get_current_user, None)
         pdf_router.parser.parse_pdf_bytes = orig_parse
         rate_limiter.clear()
 

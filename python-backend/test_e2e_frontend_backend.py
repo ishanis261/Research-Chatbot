@@ -17,6 +17,7 @@ import asyncio
 import sys
 from httpx import AsyncClient, ASGITransport
 from main import app
+from services.auth import AuthenticatedUser, get_current_user
 
 
 test_summary = {
@@ -45,17 +46,30 @@ async def run_e2e_tests():
 
     transport = ASGITransport(app=app)
     async with AsyncClient(transport=transport, base_url="http://test") as client:
-        # 1. Live Research Search Endpoint Health
+        # 1. Live Research Search Endpoint Health (public)
         res = await client.get("/health")
         log_test("Backend Health Check", res.status_code == 200, f"Status {res.status_code}")
 
-        # 2. Scholarly Sources Catalog
+        # 2. Scholarly Sources Catalog (public)
         res = await client.get("/api/research/sources")
         data = res.json()
         log_test(
             "Sources Catalog Endpoint", 
             res.status_code == 200 and len(data) >= 5, 
             f"Returned {len(data)} scholarly providers"
+        )
+
+        # 2b. Protected search requires authentication
+        res_unauth = await client.get("/api/research/search", params={"q": "transformer attention"})
+        log_test(
+            "Protected Search Enforces 401 Without Auth",
+            res_unauth.status_code == 401,
+            f"Status {res_unauth.status_code}"
+        )
+
+        app.dependency_overrides[get_current_user] = lambda: AuthenticatedUser(
+            id="00000000-0000-0000-0000-000000000099",
+            email="e2e@example.com",
         )
 
         # 3. Live Search by Keywords (Multi-Source Aggregation)
@@ -160,6 +174,8 @@ async def run_e2e_tests():
             res.status_code == 400, 
             f"Properly rejected with HTTP 400: '{res.json().get('detail')}'"
         )
+
+    app.dependency_overrides.pop(get_current_user, None)
 
     print("\n==================================================================")
     print("PHASE 3 E2E TEST SUMMARY")

@@ -1,9 +1,13 @@
 'use client';
 
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import Link from 'next/link';
-import { Bookmark, Download, Copy, Check, Search } from 'lucide-react';
-import { MOCK_PAPERS } from '@/lib/mock-data';
+import { Bookmark, Download, Copy, Check, Search, AlertCircle } from 'lucide-react';
+import {
+  listLibraryPapersApi,
+  removeLibraryPaperApi,
+  updateLibraryPaperApi,
+} from '@/lib/api';
 import { Paper } from '@/lib/types';
 import { PaperCard } from '@/components/academic/PaperCard';
 import { PaperDetailModal } from '@/components/academic/PaperDetailModal';
@@ -15,17 +19,68 @@ import { Badge } from '@/components/ui/Badge';
 import { EmptyState } from '@/components/ui/EmptyState';
 
 export default function LibraryPage() {
-  const [papers, setPapers] = useState<Paper[]>(
-    MOCK_PAPERS.filter((p) => p.is_saved)
-  );
+  const [papers, setPapers] = useState<Paper[]>([]);
+  const [isLoading, setIsLoading] = useState(true);
+  const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [searchTerm, setSearchTerm] = useState('');
   const [selectedStatus, setSelectedStatus] = useState<string>('all');
   const [selectedDomain, setSelectedDomain] = useState<string>('all');
   const [copiedAll, setCopiedAll] = useState(false);
   const [selectedPaper, setSelectedPaper] = useState<Paper | null>(null);
 
-  const handleToggleSave = (paperId: string) => {
-    setPapers((prev) => prev.filter((p) => p.id !== paperId));
+  useEffect(() => {
+    let cancelled = false;
+    async function loadLibrary() {
+      setIsLoading(true);
+      setErrorMessage(null);
+      try {
+        const saved = await listLibraryPapersApi();
+        if (!cancelled) setPapers(saved);
+      } catch (err) {
+        if (!cancelled) {
+          setErrorMessage(
+            err instanceof Error ? err.message : 'Unable to load saved papers.'
+          );
+        }
+      } finally {
+        if (!cancelled) setIsLoading(false);
+      }
+    }
+    loadLibrary();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  const handleToggleSave = async (paperId: string) => {
+    setErrorMessage(null);
+    try {
+      await removeLibraryPaperApi(paperId);
+      setPapers((prev) => prev.filter((p) => p.id !== paperId));
+      if (selectedPaper?.id === paperId) {
+        setSelectedPaper(null);
+      }
+    } catch (err) {
+      setErrorMessage(
+        err instanceof Error ? err.message : 'Unable to remove paper from library.'
+      );
+    }
+  };
+
+  const handleStatusChange = async (
+    paperId: string,
+    reading_status: 'to_read' | 'reading' | 'completed'
+  ) => {
+    try {
+      const updated = await updateLibraryPaperApi(paperId, { reading_status });
+      setPapers((prev) =>
+        prev.map((p) => (p.id === paperId ? { ...p, reading_status: updated.reading_status } : p))
+      );
+    } catch (err) {
+      setErrorMessage(
+        err instanceof Error ? err.message : 'Unable to update reading status.'
+      );
+    }
   };
 
   const filteredPapers = papers.filter((p) => {
@@ -173,16 +228,49 @@ export default function LibraryPage() {
         </div>
       </Card>
 
+      {/* Error Notice */}
+      {errorMessage && (
+        <div className="p-3.5 rounded-xl border border-status-errorBorder bg-status-errorBg text-xs text-status-error flex items-center gap-2">
+          <AlertCircle className="w-4 h-4 shrink-0" />
+          <span>{errorMessage}</span>
+        </div>
+      )}
+
       {/* Papers Feed */}
-      {filteredPapers.length > 0 ? (
+      {isLoading ? (
+        <Card className="p-8 text-center text-xs text-ink-secondary">
+          Loading your persisted library...
+        </Card>
+      ) : filteredPapers.length > 0 ? (
         <div className="grid grid-cols-1 gap-3.5">
           {filteredPapers.map((paper) => (
-            <PaperCard
-              key={paper.id}
-              paper={paper}
-              onToggleSave={handleToggleSave}
-              onSelectPaper={(p) => setSelectedPaper(p)}
-            />
+            <div key={paper.id} className="space-y-1.5">
+              <div className="flex items-center justify-end gap-2 px-1 text-[11px]">
+                <label htmlFor={`status-${paper.id}`} className="text-ink-muted">
+                  Status:
+                </label>
+                <select
+                  id={`status-${paper.id}`}
+                  value={paper.reading_status || 'to_read'}
+                  onChange={(e) =>
+                    handleStatusChange(
+                      paper.id,
+                      e.target.value as 'to_read' | 'reading' | 'completed'
+                    )
+                  }
+                  className="h-6 bg-surface border border-border rounded px-2 text-[11px] text-ink-primary focus:outline-none focus:border-accent"
+                >
+                  <option value="to_read">To Read</option>
+                  <option value="reading">Currently Reading</option>
+                  <option value="completed">Completed</option>
+                </select>
+              </div>
+              <PaperCard
+                paper={paper}
+                onToggleSave={handleToggleSave}
+                onSelectPaper={(p) => setSelectedPaper(p)}
+              />
+            </div>
           ))}
         </div>
       ) : (

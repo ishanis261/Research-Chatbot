@@ -5,6 +5,7 @@ Crossref DOI verification, scholarly sources discovery, and conversational
 academic research assistant with real-time paper retrieval.
 """
 
+import asyncio
 import logging
 from fastapi import APIRouter, Query, HTTPException, Path, Body, Depends
 from typing import Optional, List, Dict, Any
@@ -14,8 +15,9 @@ from services.crossref_client import CrossrefClient
 from services.chat_researcher import ChatResearcherService, DocumentNotFoundError
 from services.gemini_researcher import GeminiServiceError
 from services.rate_limiter import rate_limit_dependency
-from services.security import log_sanitized_error, AuthenticatedSupabaseUser
-from services.auth import require_supabase_user
+from services.security import log_sanitized_error
+from services.auth import AuthenticatedUser, get_current_user
+from services.supabase_store import _is_uuid, supabase_store
 
 logger = logging.getLogger("researchmind.research_router")
 
@@ -36,6 +38,7 @@ async def search_academic_papers(
     page: int = Query(1, ge=1, description="Page number for pagination"),
     limit: int = Query(15, ge=1, le=50, description="Number of results per page"),
     sort_by: str = Query("relevance", description="Sorting criteria: relevance, citations, year"),
+    user: AuthenticatedUser = Depends(get_current_user),
     _: None = Depends(rate_limit_dependency("search")),
 ):
     """
@@ -69,38 +72,50 @@ async def search_academic_papers(
 @router.post("/chat", response_model=ChatResponse)
 async def chat_research_assistant(
     request: ChatRequest = Body(...),
-    user: AuthenticatedSupabaseUser = Depends(require_supabase_user),
+    user: AuthenticatedUser = Depends(get_current_user),
     _: None = Depends(rate_limit_dependency("chat")),
 ):
     """
     Conversational Research Assistant powered by Gemini:
-    Extracts search intent, retrieves relevant PDF chunks or academic papers
-    when needed, and returns a grounded AI synthesis with verified citations.
+    Verifies JWT ownership of workspace/document/session, extracts search intent,
+    retrieves relevant PDF chunks or academic papers, persists chat history when
+    session_id is provided, and returns a grounded AI synthesis.
     """
     if not request.message.strip():
         raise HTTPException(status_code=400, detail="Message cannot be empty.")
 
-    try:
-        if request.document_id:
-            doc = chat_researcher.doc_store.get_by_id(request.document_id)
-            if not doc:
-                raise HTTPException(status_code=404, detail="Selected document was not found.")
-            if doc.get("user_id") not in (None, user.user_id):
-                raise HTTPException(status_code=403, detail="You do not have access to this document.")
+    resolved_workspace_title = request.workspace_title
+    resolved_workspace_id = request.workspace_id
+    if resolved_workspace_id and resolved_workspace_id.strip():
+        if _is_uuid(resolved_workspace_id):
+            ws = await asyncio.to_thread(
+                supabase_store.verify_workspace_ownership, user, resolved_workspace_id.strip()
+            )
+            resolved_workspace_title = resolved_workspace_title or ws.get("title")
+        else:
+            resolved_workspace_id = None
 
+    if request.session_id and request.session_id.strip():
+        await asyncio.to_thread(
+            supabase_store.verify_chat_session_ownership, user, request.session_id.strip()
+        )
+
+    try:
         response = await chat_researcher.handle_chat_message(
             message=request.message,
             domain=request.domain or "computer_science_ai",
             document_id=request.document_id,
             history=request.history or [],
-            workspace_id=request.workspace_id,
-            workspace_title=request.workspace_title,
+            workspace_id=resolved_workspace_id,
+            workspace_title=resolved_workspace_title,
+            current_user=user,
         )
-        return response
     except DocumentNotFoundError:
         raise HTTPException(status_code=404, detail="Selected document was not found.")
     except GeminiServiceError as exc:
         raise HTTPException(status_code=exc.status_code, detail=str(exc))
+    except HTTPException:
+        raise
     except Exception as exc:
         log_sanitized_error(logger, "Unexpected error in /api/research/chat", exc, level=logging.ERROR)
         raise HTTPException(
@@ -108,10 +123,29 @@ async def chat_research_assistant(
             detail="Unable to complete chat request due to an internal error.",
         )
 
+    if request.session_id and request.session_id.strip():
+        try:
+            await asyncio.to_thread(
+                supabase_store.append_chat_exchange,
+                user,
+                request.session_id.strip(),
+                request.message,
+                response.model_dump(),
+                request.domain or "computer_science_ai",
+                request.document_id,
+                resolved_workspace_id,
+                not request.is_retry,
+            )
+        except Exception as exc:
+            log_sanitized_error(logger, "Failed to persist chat exchange to Supabase", exc, level=logging.WARNING)
+
+    return response
+
 
 @router.get("/paper/{paper_id}", response_model=NormalizedPaper)
 async def get_paper_details(
     paper_id: str = Path(..., description="Unique paper ID (e.g. openalex:W..., arxiv:1706.03762, pubmed:33378609)"),
+    user: AuthenticatedUser = Depends(get_current_user),
     _: None = Depends(rate_limit_dependency("search")),
 ):
     """
@@ -144,6 +178,7 @@ async def get_paper_details(
 @router.get("/verify-doi")
 async def verify_doi_authenticity(
     doi: str = Query(..., description="Digital Object Identifier (DOI) to verify"),
+    user: AuthenticatedUser = Depends(get_current_user),
     _: None = Depends(rate_limit_dependency("verify")),
 ) -> Dict[str, Any]:
     """

@@ -3,84 +3,307 @@
 import React, { useState } from 'react';
 import Link from 'next/link';
 import { useRouter } from 'next/navigation';
-import { BookOpen, UserPlus, AlertCircle, LoaderCircle, CheckCircle2 } from 'lucide-react';
-import { supabase } from '@/lib/supabase-browser';
+import {
+  User,
+  AtSign,
+  Mail,
+  Lock,
+  AlertCircle,
+  CheckCircle2,
+  UserPlus,
+  Sparkles,
+  ArrowRight,
+} from 'lucide-react';
+import { createClient, getSupabasePublicConfig } from '@/lib/supabase/client';
 import { DOMAIN_LIST } from '@/lib/domains';
 import { ResearchDomain } from '@/lib/types';
+import { Card } from '@/components/ui/Card';
 import { Button } from '@/components/ui/Button';
+import { Badge } from '@/components/ui/Badge';
+
+const USERNAME_RE = /^[a-zA-Z0-9_]{3,30}$/;
 
 export default function RegisterPage() {
   const router = useRouter();
+  const { isConfigured } = getSupabasePublicConfig();
+
   const [fullName, setFullName] = useState('');
+  const [username, setUsername] = useState('');
+  const [primaryDomain, setPrimaryDomain] =
+    useState<ResearchDomain>('computer_science_ai');
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
-  const [domain, setDomain] = useState<ResearchDomain>('computer_science_ai');
-  const [error, setError] = useState<string | null>(null);
-  const [success, setSuccess] = useState<string | null>(null);
-  const [loading, setLoading] = useState(false);
 
-  const validatePassword = (value: string) => {
-    if (value.length < 8) return 'Password must be at least 8 characters.';
-    if (!/[A-Z]/.test(value)) return 'Password must include an uppercase letter.';
-    if (!/[a-z]/.test(value)) return 'Password must include a lowercase letter.';
-    if (!/[0-9]/.test(value)) return 'Password must include a number.';
-    return null;
-  };
+  const [isSubmitting, setIsSubmitting] = useState(false);
+  const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const [confirmationMessage, setConfirmationMessage] = useState<string | null>(null);
 
-  const handleSubmit = async (event: React.FormEvent) => {
-    event.preventDefault();
-    setError(null);
-    setSuccess(null);
+  const handleRegister = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setErrorMessage(null);
+    setConfirmationMessage(null);
 
-    if (!fullName.trim()) return setError('Full name is required.');
-    const passwordError = validatePassword(password);
-    if (passwordError) return setError(passwordError);
-    if (password !== confirmPassword) return setError('Passwords do not match.');
-    if (!supabase) return setError('Supabase is not configured. Add the public Supabase environment variables.');
+    const cleanName = fullName.trim();
+    const cleanUsername = username.trim().toLowerCase();
+    const cleanEmail = email.trim();
 
-    setLoading(true);
-    const { data, error: signUpError } = await supabase.auth.signUp({
-      email: email.trim(),
-      password,
-      options: { data: { full_name: fullName.trim(), primary_domain: domain, academic_role: 'researcher' } },
-    });
-    setLoading(false);
-
-    if (signUpError) {
-      setError(signUpError.message);
+    if (cleanName.length < 2) {
+      setErrorMessage('Please enter your full name (at least 2 characters).');
+      return;
+    }
+    if (cleanUsername && !USERNAME_RE.test(cleanUsername)) {
+      setErrorMessage(
+        'Username must be 3–30 characters using letters, numbers, or underscores.'
+      );
+      return;
+    }
+    if (!cleanEmail || !cleanEmail.includes('@')) {
+      setErrorMessage('Please enter a valid email address.');
+      return;
+    }
+    if (password.length < 6) {
+      setErrorMessage('Password must be at least 6 characters.');
+      return;
+    }
+    if (password !== confirmPassword) {
+      setErrorMessage('Passwords do not match.');
       return;
     }
 
-    if (data.session) {
-      router.replace('/dashboard');
+    const supabase = createClient();
+    if (!supabase) {
+      setErrorMessage(
+        'Supabase authentication is not configured. Set NEXT_PUBLIC_SUPABASE_URL and NEXT_PUBLIC_SUPABASE_ANON_KEY in frontend/.env.local.'
+      );
       return;
     }
 
-    setSuccess('Account created. Check your email to confirm your address before signing in.');
+    setIsSubmitting(true);
+    try {
+      const { data, error } = await supabase.auth.signUp({
+        email: cleanEmail,
+        password,
+        options: {
+          data: {
+            full_name: cleanName,
+            username: cleanUsername || undefined,
+            primary_domain: primaryDomain,
+          },
+        },
+      });
+
+      if (error) {
+        setErrorMessage(error.message || 'Registration failed.');
+        return;
+      }
+
+      if (data.session) {
+        router.push('/dashboard');
+        router.refresh();
+        return;
+      }
+
+      setConfirmationMessage(
+        'Account created! Please check your email inbox to confirm your address before signing in.'
+      );
+    } catch {
+      setErrorMessage('Unable to register account right now. Please try again.');
+    } finally {
+      setIsSubmitting(false);
+    }
   };
 
   return (
-    <main className="min-h-screen flex items-center justify-center px-4 py-10 bg-canvas">
-      <div className="w-full max-w-lg bg-surface border border-border rounded-2xl p-6 shadow-popover">
-        <div className="flex items-center gap-3 mb-6"><div className="w-10 h-10 rounded-xl bg-accent text-white flex items-center justify-center"><BookOpen className="w-5 h-5" /></div><div><h1 className="text-lg font-semibold">Create your ResearchMind account</h1><p className="text-xs text-ink-secondary">Join a private, multi-domain research workspace</p></div></div>
-        {error && <div role="alert" className="mb-4 flex gap-2 rounded-lg border border-status-dangerBorder bg-status-dangerBg p-3 text-xs text-status-danger"><AlertCircle className="w-4 h-4 shrink-0" />{error}</div>}
-        {success && <div role="status" className="mb-4 flex gap-2 rounded-lg border border-status-successBorder bg-status-successBg p-3 text-xs text-status-success"><CheckCircle2 className="w-4 h-4 shrink-0" />{success}</div>}
-        <form onSubmit={handleSubmit} className="space-y-4">
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-            <div className="space-y-1.5"><label htmlFor="register-name" className="text-xs font-medium">Full name</label><input id="register-name" autoComplete="name" required value={fullName} onChange={(e) => setFullName(e.target.value)} className="w-full h-10 px-3 bg-surface-subtle border border-border rounded-lg text-sm" /></div>
-            <div className="space-y-1.5"><label htmlFor="register-email" className="text-xs font-medium">Email</label><input id="register-email" type="email" autoComplete="email" required value={email} onChange={(e) => setEmail(e.target.value)} className="w-full h-10 px-3 bg-surface-subtle border border-border rounded-lg text-sm" /></div>
+    <div className="min-h-[calc(100vh-3.5rem)] flex items-center justify-center px-4 py-10">
+      <div className="w-full max-w-md space-y-5">
+        <div className="text-center space-y-2">
+          <div className="inline-flex items-center justify-center w-11 h-11 rounded-xl bg-accent text-white shadow-subtle mx-auto">
+            <Sparkles className="w-5 h-5" />
           </div>
-          <div className="space-y-1.5"><label htmlFor="register-domain" className="text-xs font-medium">Primary research domain</label><select id="register-domain" value={domain} onChange={(e) => setDomain(e.target.value as ResearchDomain)} className="w-full h-10 px-3 bg-surface-subtle border border-border rounded-lg text-sm">{DOMAIN_LIST.map((item) => <option key={item.id} value={item.id}>{item.label}</option>)}</select></div>
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-            <div className="space-y-1.5"><label htmlFor="register-password" className="text-xs font-medium">Password</label><input id="register-password" type="password" autoComplete="new-password" required value={password} onChange={(e) => setPassword(e.target.value)} className="w-full h-10 px-3 bg-surface-subtle border border-border rounded-lg text-sm" /></div>
-            <div className="space-y-1.5"><label htmlFor="register-confirm" className="text-xs font-medium">Confirm password</label><input id="register-confirm" type="password" autoComplete="new-password" required value={confirmPassword} onChange={(e) => setConfirmPassword(e.target.value)} className="w-full h-10 px-3 bg-surface-subtle border border-border rounded-lg text-sm" /></div>
+          <div>
+            <Badge variant="accent">Researcher Onboarding</Badge>
           </div>
-          <p className="text-[11px] text-ink-muted">Use at least 8 characters with uppercase, lowercase, and a number.</p>
-          <Button type="submit" variant="primary" size="lg" disabled={loading} className="w-full">{loading ? <LoaderCircle className="w-4 h-4 animate-spin" /> : <UserPlus className="w-4 h-4" />}Create account</Button>
-        </form>
-        <p className="mt-5 text-center text-xs text-ink-secondary">Already have an account? <Link href="/login" className="text-accent font-medium">Sign in</Link></p>
+          <h1 className="text-2xl font-semibold text-ink-primary tracking-tight">
+            Create your ResearchMind AI account
+          </h1>
+          <p className="text-xs text-ink-secondary">
+            Isolate your workspaces, PDFs, saved citations, and chat history with Row-Level Security.
+          </p>
+        </div>
+
+        <Card className="p-6 space-y-4">
+          {!isConfigured && (
+            <div className="p-3 rounded-lg border border-amber-300 bg-amber-50 text-[11px] text-amber-900 space-y-1">
+              <p className="font-semibold">Supabase Configuration Required</p>
+              <p>
+                Add <code>NEXT_PUBLIC_SUPABASE_URL</code> and{' '}
+                <code>NEXT_PUBLIC_SUPABASE_ANON_KEY</code> to <code>frontend/.env.local</code> to enable registration.
+              </p>
+            </div>
+          )}
+
+          {errorMessage && (
+            <div
+              role="alert"
+              className="p-3 rounded-lg border border-status-errorBorder bg-status-errorBg text-xs text-status-error flex items-start gap-2"
+            >
+              <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+              <span>{errorMessage}</span>
+            </div>
+          )}
+
+          {confirmationMessage && (
+            <div className="p-3 rounded-lg border border-status-successBorder bg-status-successBg text-xs text-status-success flex items-start gap-2">
+              <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5" />
+              <div className="space-y-1">
+                <p>{confirmationMessage}</p>
+                <Link href="/login" className="underline font-semibold">
+                  Go to Sign In
+                </Link>
+              </div>
+            </div>
+          )}
+
+          <form onSubmit={handleRegister} className="space-y-3.5 text-xs" noValidate>
+            <div className="space-y-1.5">
+              <label htmlFor="reg-fullname" className="font-medium text-ink-primary block">
+                Full Name
+              </label>
+              <div className="relative">
+                <User className="w-3.5 h-3.5 text-ink-muted absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                <input
+                  id="reg-fullname"
+                  type="text"
+                  required
+                  value={fullName}
+                  onChange={(e) => setFullName(e.target.value)}
+                  placeholder="Dr. Maya Lin"
+                  className="w-full h-9 pl-9 pr-3 bg-surface-subtle border border-border rounded-lg text-xs text-ink-primary placeholder:text-ink-muted focus:outline-none focus:bg-surface focus:border-accent"
+                />
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div className="space-y-1.5">
+                <label htmlFor="reg-username" className="font-medium text-ink-primary block">
+                  Username
+                </label>
+                <div className="relative">
+                  <AtSign className="w-3.5 h-3.5 text-ink-muted absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                  <input
+                    id="reg-username"
+                    type="text"
+                    value={username}
+                    onChange={(e) => setUsername(e.target.value)}
+                    placeholder="maya_lin"
+                    className="w-full h-9 pl-9 pr-3 bg-surface-subtle border border-border rounded-lg text-xs text-ink-primary placeholder:text-ink-muted focus:outline-none focus:bg-surface focus:border-accent"
+                  />
+                </div>
+              </div>
+
+              <div className="space-y-1.5">
+                <label htmlFor="reg-domain" className="font-medium text-ink-primary block">
+                  Primary Domain
+                </label>
+                <select
+                  id="reg-domain"
+                  value={primaryDomain}
+                  onChange={(e) => setPrimaryDomain(e.target.value as ResearchDomain)}
+                  className="w-full h-9 px-2.5 bg-surface-subtle border border-border rounded-lg text-xs text-ink-primary focus:outline-none focus:bg-surface focus:border-accent"
+                >
+                  {DOMAIN_LIST.map((dom) => (
+                    <option key={dom.id} value={dom.id}>
+                      {dom.shortLabel}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            </div>
+
+            <div className="space-y-1.5">
+              <label htmlFor="reg-email" className="font-medium text-ink-primary block">
+                Email Address
+              </label>
+              <div className="relative">
+                <Mail className="w-3.5 h-3.5 text-ink-muted absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                <input
+                  id="reg-email"
+                  type="email"
+                  autoComplete="email"
+                  required
+                  value={email}
+                  onChange={(e) => setEmail(e.target.value)}
+                  placeholder="researcher@university.edu"
+                  className="w-full h-9 pl-9 pr-3 bg-surface-subtle border border-border rounded-lg text-xs text-ink-primary placeholder:text-ink-muted focus:outline-none focus:bg-surface focus:border-accent"
+                />
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div className="space-y-1.5">
+                <label htmlFor="reg-password" className="font-medium text-ink-primary block">
+                  Password
+                </label>
+                <div className="relative">
+                  <Lock className="w-3.5 h-3.5 text-ink-muted absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                  <input
+                    id="reg-password"
+                    type="password"
+                    autoComplete="new-password"
+                    required
+                    value={password}
+                    onChange={(e) => setPassword(e.target.value)}
+                    placeholder="Min. 6 characters"
+                    className="w-full h-9 pl-9 pr-3 bg-surface-subtle border border-border rounded-lg text-xs text-ink-primary placeholder:text-ink-muted focus:outline-none focus:bg-surface focus:border-accent"
+                  />
+                </div>
+              </div>
+
+              <div className="space-y-1.5">
+                <label htmlFor="reg-confirm" className="font-medium text-ink-primary block">
+                  Confirm Password
+                </label>
+                <div className="relative">
+                  <Lock className="w-3.5 h-3.5 text-ink-muted absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                  <input
+                    id="reg-confirm"
+                    type="password"
+                    autoComplete="new-password"
+                    required
+                    value={confirmPassword}
+                    onChange={(e) => setConfirmPassword(e.target.value)}
+                    placeholder="Repeat password"
+                    className="w-full h-9 pl-9 pr-3 bg-surface-subtle border border-border rounded-lg text-xs text-ink-primary placeholder:text-ink-muted focus:outline-none focus:bg-surface focus:border-accent"
+                  />
+                </div>
+              </div>
+            </div>
+
+            <Button
+              type="submit"
+              variant="primary"
+              size="lg"
+              disabled={isSubmitting}
+              className="w-full justify-center"
+            >
+              <UserPlus className="w-3.5 h-3.5" />
+              <span>{isSubmitting ? 'Creating account...' : 'Create Account'}</span>
+            </Button>
+          </form>
+
+          <div className="pt-3 border-t border-border text-center text-xs text-ink-secondary">
+            Already have an account?{' '}
+            <Link
+              href="/login"
+              className="font-semibold text-accent hover:text-accent-hover inline-flex items-center gap-0.5"
+            >
+              <span>Sign in</span>
+              <ArrowRight className="w-3 h-3" />
+            </Link>
+          </div>
+        </Card>
       </div>
-    </main>
+    </div>
   );
 }
