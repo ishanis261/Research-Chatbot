@@ -23,8 +23,8 @@ import {
   MOCK_PAPERS,
   MOCK_PROJECTS,
   MOCK_UPLOADED_DOCS,
-  CURRENT_USER,
 } from '@/lib/mock-data';
+import { formatWelcomeGreeting, useUserProfile } from '@/lib/user-profile';
 import { PaperCard } from '@/components/academic/PaperCard';
 import { PaperDetailModal } from '@/components/academic/PaperDetailModal';
 import { DocumentSummaryModal } from '@/components/academic/DocumentSummaryModal';
@@ -65,14 +65,22 @@ const RESEARCH_SUGGESTIONS: {
 
 export default function DashboardPage() {
   const router = useRouter();
+  const { profile, hydrated } = useUserProfile();
   const [activeDomain, setActiveDomain] = useState<ResearchDomain>(
-    CURRENT_USER.primary_domain
+    profile.primary_domain
   );
+  const [hasManualDomainSelection, setHasManualDomainSelection] = useState(false);
   const [heroQuery, setHeroQuery] = useState('');
   const [documents, setDocuments] = useState<UploadedDoc[]>(MOCK_UPLOADED_DOCS);
   const [selectedPaper, setSelectedPaper] = useState<Paper | null>(null);
   const [selectedDoc, setSelectedDoc] = useState<UploadedDoc | null>(null);
   const [isSummaryOpen, setIsSummaryOpen] = useState(false);
+
+  useEffect(() => {
+    if (hydrated && !hasManualDomainSelection) {
+      setActiveDomain(profile.primary_domain);
+    }
+  }, [hydrated, hasManualDomainSelection, profile.primary_domain]);
 
   const activeMeta = RESEARCH_DOMAINS[activeDomain];
 
@@ -116,12 +124,14 @@ export default function DashboardPage() {
           <div className="space-y-1.5">
             <div className="flex items-center gap-2 flex-wrap">
               <DomainBadge domain={activeDomain} size="sm" />
-              <span className="text-[11px] text-ink-secondary">
-                {CURRENT_USER.institution}
-              </span>
+              {profile.institution && (
+                <span className="text-[11px] text-ink-secondary">
+                  {profile.institution}
+                </span>
+              )}
             </div>
             <h1 className="text-xl sm:text-2xl font-semibold text-ink-primary tracking-tight">
-              Welcome back, {CURRENT_USER.full_name}
+              {formatWelcomeGreeting(profile.full_name)}
             </h1>
             <p className="text-xs text-ink-secondary max-w-2xl">
               Search verified literature across OpenAlex, arXiv, PubMed, and Semantic Scholar, inspect uploaded PDFs, or synthesize citations in your workspaces.
@@ -179,7 +189,10 @@ export default function DashboardPage() {
               <button
                 key={dom.id}
                 type="button"
-                onClick={() => setActiveDomain(dom.id)}
+                onClick={() => {
+                  setHasManualDomainSelection(true);
+                  setActiveDomain(dom.id);
+                }}
                 className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-[11px] font-medium border transition-colors ${active
                   ? 'bg-accent-soft text-accent border-accent-border font-semibold'
                   : 'bg-surface text-ink-secondary border-border hover:text-ink-primary hover:bg-surface-subtle'

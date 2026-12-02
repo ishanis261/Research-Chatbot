@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   User,
   ShieldCheck,
@@ -10,6 +10,12 @@ import {
   SlidersHorizontal,
 } from 'lucide-react';
 import { CURRENT_USER } from '@/lib/mock-data';
+import {
+  loadUserPreferences,
+  loadUserProfile,
+  saveUserPreferences,
+  saveUserProfile,
+} from '@/lib/user-profile';
 import { DOMAIN_LIST } from '@/lib/domains';
 import { ResearchDomain } from '@/lib/types';
 import { Card } from '@/components/ui/Card';
@@ -27,8 +33,33 @@ export default function SettingsPage() {
   const [enforceDoiChecks, setEnforceDoiChecks] = useState(true);
   const [savedSuccess, setSavedSuccess] = useState(false);
 
+  useEffect(() => {
+    const storedProfile = loadUserProfile();
+    const storedPrefs = loadUserPreferences();
+    setFullName(storedProfile.full_name);
+    setEmail(storedProfile.email);
+    setInstitution(storedProfile.institution);
+    setPrimaryDomain(storedProfile.primary_domain);
+    setPrivateByDefault(storedPrefs.privateByDefault);
+    setEnforceDoiChecks(storedPrefs.enforceDoiChecks);
+  }, []);
+
   const handleSave = (e: React.FormEvent) => {
     e.preventDefault();
+    const updated = saveUserProfile({
+      full_name: fullName.trim(),
+      email: email.trim(),
+      institution: institution.trim(),
+      primary_domain: primaryDomain,
+    });
+    saveUserPreferences({
+      privateByDefault,
+      enforceDoiChecks,
+    });
+    setFullName(updated.full_name);
+    setEmail(updated.email);
+    setInstitution(updated.institution);
+    setPrimaryDomain(updated.primary_domain);
     setSavedSuccess(true);
     setTimeout(() => setSavedSuccess(false), 2500);
   };
@@ -235,11 +266,11 @@ export default function SettingsPage() {
           {savedSuccess ? (
             <span className="text-xs font-medium text-status-success flex items-center gap-1.5">
               <CheckCircle2 className="w-4 h-4" />
-              Preferences saved for this session.
+              Preferences saved and applied across your workspace.
             </span>
           ) : (
             <span className="text-[11px] text-ink-muted">
-              Note: Profile persistence is currently local to the browser session.
+              Profile changes are saved locally and sync immediately across pages.
             </span>
           )}
           <Button type="submit" variant="primary" size="md">

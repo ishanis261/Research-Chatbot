@@ -25,8 +25,8 @@ import {
   Home,
   CheckCircle2,
 } from 'lucide-react';
-import { CURRENT_USER } from '@/lib/mock-data';
 import { RESEARCH_DOMAINS } from '@/lib/domains';
+import { getUserInitials, useUserProfile } from '@/lib/user-profile';
 import { cn } from '@/lib/utils';
 
 interface ResourceItem {
@@ -102,14 +102,12 @@ export const TopNavbar: React.FC = () => {
 
   const navContainerRef = useRef<HTMLDivElement>(null);
   const searchInputRef = useRef<HTMLInputElement>(null);
+  const { profile } = useUserProfile();
 
-  const userInitials = CURRENT_USER.full_name
-    .split(' ')
-    .filter(Boolean)
-    .map((n) => n[0])
-    .slice(0, 2)
-    .join('');
-  const userDomain = RESEARCH_DOMAINS[CURRENT_USER.primary_domain];
+  const displayName = profile.full_name.trim() || 'Researcher';
+  const userInitials = getUserInitials(profile.full_name);
+  const userDomain =
+    RESEARCH_DOMAINS[profile.primary_domain] || RESEARCH_DOMAINS.computer_science_ai;
 
   const closeAllMenus = () => {
     setResourcesOpen(false);
@@ -468,10 +466,10 @@ export const TopNavbar: React.FC = () => {
               >
                 <div className="px-2.5 py-2 border-b border-border mb-1">
                   <p className="text-xs font-semibold text-ink-primary truncate">
-                    {CURRENT_USER.full_name}
+                    {displayName}
                   </p>
                   <p className="text-[11px] text-ink-secondary truncate">
-                    {CURRENT_USER.role}
+                    {profile.role}
                   </p>
                   <p className="text-[10px] text-ink-muted mt-0.5 truncate">
                     {userDomain.label}
