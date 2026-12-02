@@ -134,3 +134,72 @@ def is_valid_pdf_signature(header_bytes: bytes) -> bool:
         return False
     head = header_bytes[:1024]
     return bool(PDF_MAGIC_RE.search(head))
+
+
+class AuthenticatedSupabaseUser:
+    """Verified identity extracted from a Supabase access token."""
+
+    def __init__(self, user_id: str, email: Optional[str] = None, role: str = "authenticated"):
+        self.user_id = user_id
+        self.email = email
+        self.role = role
+
+
+def verify_supabase_access_token(token: str) -> AuthenticatedSupabaseUser:
+    """
+    Verifies a Supabase access token locally.
+
+    Supports Supabase asymmetric JWKS verification (preferred) and legacy HS256
+    JWT secret verification. It never accepts a caller-supplied user ID as identity.
+    """
+    if not token:
+        raise ValueError("Missing bearer token")
+
+    try:
+        import jwt
+    except ImportError as exc:
+        raise RuntimeError("PyJWT is required for Supabase access-token verification") from exc
+
+    supabase_url = os.getenv("SUPABASE_URL") or os.getenv("NEXT_PUBLIC_SUPABASE_URL")
+    jwt_secret = os.getenv("SUPABASE_JWT_SECRET", "").strip()
+
+    try:
+        claims: dict
+        if jwt_secret:
+            claims = jwt.decode(
+                token,
+                jwt_secret,
+                algorithms=["HS256"],
+                audience="authenticated",
+                options={"verify_aud": True, "verify_exp": True},
+            )
+        else:
+            if not supabase_url:
+                raise RuntimeError("SUPABASE_URL or SUPABASE_JWT_SECRET must be configured")
+
+            jwks_url = supabase_url.rstrip("/") + "/auth/v1/.well-known/jwks.json"
+            jwks_client = jwt.PyJWKClient(jwks_url, cache_keys=True, lifespan=300)
+            signing_key = jwks_client.get_signing_key_from_jwt(token)
+            claims = jwt.decode(
+                token,
+                signing_key.key,
+                algorithms=["RS256", "ES256"],
+                audience="authenticated",
+                options={"verify_aud": True, "verify_exp": True},
+            )
+    except jwt.PyJWTError as exc:
+        raise ValueError("Invalid or expired Supabase access token") from exc
+
+    subject = str(claims.get("sub") or "").strip()
+    if not subject:
+        raise ValueError("Supabase access token has no subject")
+
+    role = str(claims.get("role") or "authenticated")
+    if role not in {"authenticated", "service_role"}:
+        raise ValueError("Supabase access token role is not authorized")
+
+    return AuthenticatedSupabaseUser(
+        user_id=subject,
+        email=claims.get("email") if isinstance(claims.get("email"), str) else None,
+        role=role,
+    )

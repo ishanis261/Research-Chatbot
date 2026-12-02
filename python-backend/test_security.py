@@ -22,11 +22,13 @@ from services.crossref_client import CrossrefClient
 from services.gemini_researcher import GeminiResearcherService
 from services.rate_limiter import rate_limiter
 from services.security import (
+    AuthenticatedSupabaseUser,
     is_valid_pdf_signature,
     parse_cors_origins,
     redact_sensitive_text,
     sanitize_upload_filename,
 )
+from services.auth import require_supabase_user
 
 
 def _make_pdf_bytes(num_pages: int = 1, text: str = "Academic PDF test content.") -> bytes:
@@ -93,6 +95,10 @@ async def test_pdf_upload_security():
 
     transport = ASGITransport(app=backend_main.app)
     uploaded_ids = []
+    backend_main.app.dependency_overrides[require_supabase_user] = lambda: AuthenticatedSupabaseUser(
+        user_id="00000000-0000-0000-0000-000000000001",
+        email="security-test@example.com",
+    )
     try:
         async with AsyncClient(transport=transport, base_url="http://test") as client:
             # 1. Valid PDF accepted with sanitized filename
@@ -162,6 +168,7 @@ async def test_pdf_upload_security():
             for did in uploaded_ids:
                 await client.delete(f"/pdf/documents/{did}")
     finally:
+        backend_main.app.dependency_overrides.pop(require_supabase_user, None)
         rate_limiter.clear()
         if old_mb is None:
             os.environ.pop("MAX_PDF_UPLOAD_MB", None)
@@ -211,6 +218,10 @@ async def test_rate_limiting():
     )
 
     transport = ASGITransport(app=backend_main.app)
+    backend_main.app.dependency_overrides[require_supabase_user] = lambda: AuthenticatedSupabaseUser(
+        user_id="00000000-0000-0000-0000-000000000002",
+        email="rate-test@example.com",
+    )
     try:
         async with AsyncClient(transport=transport, base_url="http://test") as client:
             r1 = await client.get("/verify/doi", params={"doi": "10.1000/test"})

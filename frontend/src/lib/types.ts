@@ -118,11 +118,16 @@ export interface ProjectWorkspace {
 export interface UserProfile {
   id: string;
   full_name: string;
+  username?: string;
   email: string;
   institution: string;
   primary_domain: ResearchDomain;
   role: string;
   avatar_url?: string;
+  research_interests?: string[];
+  biography?: string;
+  private_by_default?: boolean;
+  enforce_doi_checks?: boolean;
 }
 
 export interface DocumentSection {

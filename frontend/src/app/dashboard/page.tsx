@@ -24,7 +24,8 @@ import {
   MOCK_PROJECTS,
   MOCK_UPLOADED_DOCS,
 } from '@/lib/mock-data';
-import { formatWelcomeGreeting, useUserProfile } from '@/lib/user-profile';
+import { formatWelcomeGreeting } from '@/lib/user-profile';
+import { useAuthProfile } from '@/components/auth/AuthProfileProvider';
 import { PaperCard } from '@/components/academic/PaperCard';
 import { PaperDetailModal } from '@/components/academic/PaperDetailModal';
 import { DocumentSummaryModal } from '@/components/academic/DocumentSummaryModal';
@@ -65,7 +66,12 @@ const RESEARCH_SUGGESTIONS: {
 
 export default function DashboardPage() {
   const router = useRouter();
-  const { profile, hydrated } = useUserProfile();
+  const { profile: authProfile, loading: profileLoading } = useAuthProfile();
+  const profile = authProfile || {
+    id: '', full_name: 'Researcher', email: '', institution: '',
+    primary_domain: 'computer_science_ai' as ResearchDomain, role: 'researcher'
+  };
+  const hydrated = !profileLoading;
   const [activeDomain, setActiveDomain] = useState<ResearchDomain>(
     profile.primary_domain
   );

@@ -9,13 +9,7 @@ import {
   Lock,
   SlidersHorizontal,
 } from 'lucide-react';
-import { CURRENT_USER } from '@/lib/mock-data';
-import {
-  loadUserPreferences,
-  loadUserProfile,
-  saveUserPreferences,
-  saveUserProfile,
-} from '@/lib/user-profile';
+import { useAuthProfile } from '@/components/auth/AuthProfileProvider';
 import { DOMAIN_LIST } from '@/lib/domains';
 import { ResearchDomain } from '@/lib/types';
 import { Card } from '@/components/ui/Card';
@@ -23,45 +17,78 @@ import { Button } from '@/components/ui/Button';
 import { Badge } from '@/components/ui/Badge';
 
 export default function SettingsPage() {
-  const [fullName, setFullName] = useState(CURRENT_USER.full_name);
-  const [email, setEmail] = useState(CURRENT_USER.email);
-  const [institution, setInstitution] = useState(CURRENT_USER.institution);
+  const {
+    profile,
+    updateProfile,
+    updatePreferences,
+    preferences,
+  } = useAuthProfile();
+  const [fullName, setFullName] = useState(profile?.full_name || '');
+  const [email, setEmail] = useState(profile?.email || '');
+  const [institution, setInstitution] = useState(profile?.institution || '');
   const [primaryDomain, setPrimaryDomain] = useState<ResearchDomain>(
-    CURRENT_USER.primary_domain
+    profile?.primary_domain || 'computer_science_ai'
   );
-  const [privateByDefault, setPrivateByDefault] = useState(true);
-  const [enforceDoiChecks, setEnforceDoiChecks] = useState(true);
+  const [privateByDefault, setPrivateByDefault] = useState<boolean>(
+    preferences?.privateByDefault ?? true
+  );
+  const [enforceDoiChecks, setEnforceDoiChecks] = useState<boolean>(
+    preferences?.enforceDoiChecks ?? true
+  );
   const [savedSuccess, setSavedSuccess] = useState(false);
+  const [username, setUsername] = useState(profile?.username || '');
+  const [avatarUrl, setAvatarUrl] = useState(profile?.avatar_url || '');
+  const [researchInterests, setResearchInterests] = useState(
+    (profile?.research_interests || []).join(', ')
+  );
+  const [biography, setBiography] = useState(profile?.biography || '');
+  const [saveError, setSaveError] = useState<string | null>(null);
 
   useEffect(() => {
-    const storedProfile = loadUserProfile();
-    const storedPrefs = loadUserPreferences();
-    setFullName(storedProfile.full_name);
-    setEmail(storedProfile.email);
-    setInstitution(storedProfile.institution);
-    setPrimaryDomain(storedProfile.primary_domain);
-    setPrivateByDefault(storedPrefs.privateByDefault);
-    setEnforceDoiChecks(storedPrefs.enforceDoiChecks);
-  }, []);
+    if (profile) {
+      setFullName(profile.full_name);
+      setEmail(profile.email);
+      setInstitution(profile.institution);
+      setPrimaryDomain(profile.primary_domain);
+      setUsername(profile.username || '');
+      setAvatarUrl(profile.avatar_url || '');
+      setResearchInterests((profile.research_interests || []).join(', '));
+      setBiography(profile.biography || '');
+    }
+    if (preferences) {
+      setPrivateByDefault(preferences.privateByDefault);
+      setEnforceDoiChecks(preferences.enforceDoiChecks);
+    }
+  }, [profile, preferences]);
 
-  const handleSave = (e: React.FormEvent) => {
+  const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
-    const updated = saveUserProfile({
-      full_name: fullName.trim(),
-      email: email.trim(),
-      institution: institution.trim(),
-      primary_domain: primaryDomain,
-    });
-    saveUserPreferences({
-      privateByDefault,
-      enforceDoiChecks,
-    });
-    setFullName(updated.full_name);
-    setEmail(updated.email);
-    setInstitution(updated.institution);
-    setPrimaryDomain(updated.primary_domain);
-    setSavedSuccess(true);
-    setTimeout(() => setSavedSuccess(false), 2500);
+    setSaveError(null);
+    const cleanUsername = username.trim().toLowerCase();
+    if (cleanUsername && !/^[a-z0-9][a-z0-9._-]{2,31}$/.test(cleanUsername)) {
+      setSaveError('Username must be 3–32 characters and use only lowercase letters, numbers, dots, underscores, or hyphens.');
+      return;
+    }
+
+    try {
+      const updatedProfile = await updateProfile({
+        full_name: fullName.trim(),
+        username: cleanUsername || undefined,
+        institution: institution.trim(),
+        primary_domain: primaryDomain,
+        avatar_url: avatarUrl.trim() || undefined,
+        research_interests: researchInterests.split(',').map((item) => item.trim()).filter(Boolean),
+        biography: biography.trim(),
+      });
+      await updatePreferences({ privateByDefault, enforceDoiChecks });
+      setFullName(updatedProfile.full_name);
+      setInstitution(updatedProfile.institution);
+      setPrimaryDomain(updatedProfile.primary_domain);
+      setSavedSuccess(true);
+      setTimeout(() => setSavedSuccess(false), 2500);
+    } catch (error) {
+      setSaveError(error instanceof Error ? error.message : 'Unable to save profile changes.');
+    }
   };
 
   return (
@@ -141,6 +168,57 @@ export default function SettingsPage() {
                   </option>
                 ))}
               </select>
+            </div>
+
+            <div className="space-y-1.5">
+              <label htmlFor="settings-username" className="font-medium text-ink-primary block">
+                Username
+              </label>
+              <input
+                id="settings-username"
+                type="text"
+                value={username}
+                onChange={(e) => setUsername(e.target.value)}
+                className="w-full h-9 px-3 bg-surface-subtle border border-border rounded-lg text-xs text-ink-primary focus:outline-none focus:bg-surface focus:border-accent"
+              />
+            </div>
+
+            <div className="space-y-1.5">
+              <label htmlFor="settings-avatar" className="font-medium text-ink-primary block">
+                Profile Picture URL
+              </label>
+              <input
+                id="settings-avatar"
+                type="url"
+                value={avatarUrl}
+                onChange={(e) => setAvatarUrl(e.target.value)}
+                className="w-full h-9 px-3 bg-surface-subtle border border-border rounded-lg text-xs text-ink-primary focus:outline-none focus:bg-surface focus:border-accent"
+              />
+            </div>
+
+            <div className="space-y-1.5">
+              <label htmlFor="settings-research-interests" className="font-medium text-ink-primary block">
+                Research Interests
+              </label>
+              <input
+                id="settings-research-interests"
+                type="text"
+                value={researchInterests}
+                onChange={(e) => setResearchInterests(e.target.value)}
+                className="w-full h-9 px-3 bg-surface-subtle border border-border rounded-lg text-xs text-ink-primary focus:outline-none focus:bg-surface focus:border-accent"
+              />
+            </div>
+
+            <div className="space-y-1.5">
+              <label htmlFor="settings-biography" className="font-medium text-ink-primary block">
+                Biography
+              </label>
+              <textarea
+                id="settings-biography"
+                value={biography}
+                onChange={(e) => setBiography(e.target.value)}
+                className="w-full h-20 px-3 bg-surface-subtle border border-border rounded-lg text-xs text-ink-primary focus:outline-none focus:bg-surface focus:border-accent resize-none"
+              />
             </div>
           </div>
         </Card>
@@ -270,7 +348,7 @@ export default function SettingsPage() {
             </span>
           ) : (
             <span className="text-[11px] text-ink-muted">
-              Profile changes are saved locally and sync immediately across pages.
+              Profile changes are saved to Supabase and sync immediately across pages.
             </span>
           )}
           <Button type="submit" variant="primary" size="md">
@@ -278,6 +356,12 @@ export default function SettingsPage() {
             Save Preferences
           </Button>
         </div>
+
+        {saveError && (
+          <div className="mt-4 text-sm text-status-error">
+            {saveError}
+          </div>
+        )}
       </form>
     </div>
   );

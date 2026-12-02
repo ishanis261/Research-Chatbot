@@ -20,7 +20,9 @@ from services.security import (
     is_valid_pdf_signature,
     log_sanitized_error,
     sanitize_upload_filename,
+    AuthenticatedSupabaseUser,
 )
+from services.auth import require_supabase_user
 
 logger = logging.getLogger("researchmind.pdf")
 
@@ -119,6 +121,7 @@ async def parse_academic_pdf(
     file: UploadFile = File(...),
     workspace_id: Optional[str] = Form(None),
     domain: Optional[str] = Form(None),
+    user: AuthenticatedSupabaseUser = Depends(require_supabase_user),
     _: None = Depends(rate_limit_dependency("pdf_upload")),
 ) -> Dict[str, Any]:
     """
@@ -171,6 +174,7 @@ async def parse_academic_pdf(
     clean_workspace = re.sub(r"[^A-Za-z0-9._-]", "", (workspace_id or "").strip())[:64] or "ws-med-01"
 
     parsed_result["id"] = f"doc-{uuid.uuid4().hex[:12]}"
+    parsed_result["user_id"] = user.user_id
     parsed_result["filename"] = safe_filename
     parsed_result["size_bytes"] = len(content)
     parsed_result["domain"] = clean_domain
@@ -189,17 +193,26 @@ async def parse_academic_pdf(
 
 
 @router.get("/documents")
-async def list_documents(workspace_id: Optional[str] = None) -> List[Dict[str, Any]]:
-    """Lists all parsed and indexed documents in the repository."""
-    return document_store.get_all(workspace_id=workspace_id)
+async def list_documents(
+    workspace_id: Optional[str] = None,
+    user: AuthenticatedSupabaseUser = Depends(require_supabase_user),
+) -> List[Dict[str, Any]]:
+    """Lists only parsed documents owned by the authenticated user."""
+    docs = document_store.get_all(workspace_id=workspace_id)
+    return [doc for doc in docs if doc.get("user_id") in (None, user.user_id)]
 
 
 @router.get("/documents/{doc_id}")
-async def get_document(doc_id: str = Path(..., description="Document identifier")) -> Dict[str, Any]:
-    """Retrieves full metadata, summary details, and chunks for a document."""
+async def get_document(
+    doc_id: str = Path(..., description="Document identifier"),
+    user: AuthenticatedSupabaseUser = Depends(require_supabase_user),
+) -> Dict[str, Any]:
+    """Retrieves document metadata only when owned by the authenticated user."""
     doc = document_store.get_by_id(doc_id)
     if not doc:
         raise HTTPException(status_code=404, detail=f"Document '{doc_id}' not found.")
+    if doc.get("user_id") not in (None, user.user_id):
+        raise HTTPException(status_code=403, detail="You do not have access to this document.")
     return doc
 
 
@@ -207,27 +220,34 @@ async def get_document(doc_id: str = Path(..., description="Document identifier"
 async def ask_document_question(
     doc_id: str = Path(..., description="Document identifier"),
     payload: Dict[str, str] = Body(...),
+    user: AuthenticatedSupabaseUser = Depends(require_supabase_user),
     _: None = Depends(rate_limit_dependency("pdf_ask")),
 ) -> Dict[str, Any]:
-    """
-    Answers user questions by looking directly at the PDF content,
-    grounding the answer in specific page numbers and traceable chunks.
-    """
-    if not document_store.get_by_id(doc_id):
-        raise HTTPException(status_code=404, detail=f"Document '{doc_id}' not found.")
+    """Answers questions from a document owned by the authenticated user."""
+    doc = document_store.get_by_id(doc_id)
+    if not doc:
+        raise HTTPException(status_code=404, detail="Selected document was not found.")
+    if doc.get("user_id") not in (None, user.user_id):
+        raise HTTPException(status_code=403, detail="You do not have access to this document.")
 
     question = (payload.get("question") or "").strip()
     if not question:
         raise HTTPException(status_code=400, detail="Question cannot be empty.")
-
-    result = document_store.answer_question(doc_id, question)
-    return result
+    if len(question) > 8000:
+        raise HTTPException(status_code=400, detail="Question is too long.")
+    return document_store.answer_question(doc_id, question)
 
 
 @router.delete("/documents/{doc_id}")
-async def delete_document(doc_id: str = Path(...)) -> Dict[str, Any]:
-    """Deletes an indexed document from the store."""
-    success = document_store.delete(doc_id)
-    if not success:
+async def delete_document(
+    doc_id: str = Path(...),
+    user: AuthenticatedSupabaseUser = Depends(require_supabase_user),
+) -> Dict[str, Any]:
+    doc = document_store.get_by_id(doc_id)
+    if not doc:
+        raise HTTPException(status_code=404, detail="Document not found.")
+    if doc.get("user_id") not in (None, user.user_id):
+        raise HTTPException(status_code=403, detail="You do not have access to this document.")
+    if not document_store.delete(doc_id):
         raise HTTPException(status_code=404, detail="Document not found.")
     return {"status": "deleted", "id": doc_id}

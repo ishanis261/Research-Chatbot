@@ -5,6 +5,7 @@ import {
   UploadedDoc,
   VerifiedCitation,
 } from './types';
+import { supabase } from './supabase-browser';
 
 export const API_BASE_URL = (
   process.env.NEXT_PUBLIC_FASTAPI_URL ||
@@ -67,6 +68,13 @@ async function apiFetch<T>(path: string, init?: ApiFetchOptions): Promise<T> {
     }
   }
 
+  const authHeaders = new Headers(fetchInit.headers || undefined);
+  if (supabase) {
+    const { data } = await supabase.auth.getSession();
+    const accessToken = data.session?.access_token;
+    if (accessToken) authHeaders.set('Authorization', `Bearer ${accessToken}`);
+  }
+
   const timer =
     timeoutMs > 0
       ? setTimeout(() => {
@@ -77,7 +85,7 @@ async function apiFetch<T>(path: string, init?: ApiFetchOptions): Promise<T> {
 
   let res: Response;
   try {
-    res = await fetch(url, { ...fetchInit, signal: controller.signal });
+    res = await fetch(url, { ...fetchInit, signal: controller.signal, headers: authHeaders });
   } catch (err) {
     if (timedOut) {
       throw new ApiError(

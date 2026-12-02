@@ -24,9 +24,11 @@ import {
   Bookmark,
   Home,
   CheckCircle2,
+  LogOut,
 } from 'lucide-react';
 import { RESEARCH_DOMAINS } from '@/lib/domains';
-import { getUserInitials, useUserProfile } from '@/lib/user-profile';
+import { getUserInitials } from '@/lib/user-profile';
+import { useAuthProfile } from '@/components/auth/AuthProfileProvider';
 import { cn } from '@/lib/utils';
 
 interface ResourceItem {
@@ -102,7 +104,16 @@ export const TopNavbar: React.FC = () => {
 
   const navContainerRef = useRef<HTMLDivElement>(null);
   const searchInputRef = useRef<HTMLInputElement>(null);
-  const { profile } = useUserProfile();
+  const { profile: authProfile, signOut, loading: authLoading } = useAuthProfile();
+
+  const profile = authProfile || {
+    id: '',
+    full_name: 'Researcher',
+    email: '',
+    institution: '',
+    primary_domain: 'computer_science_ai' as const,
+    role: 'researcher',
+  };
 
   const displayName = profile.full_name.trim() || 'Researcher';
   const userInitials = getUserInitials(profile.full_name);
@@ -504,6 +515,19 @@ export const TopNavbar: React.FC = () => {
                   <Settings className="w-3.5 h-3.5 text-ink-secondary" />
                   <span>Settings &amp; Governance</span>
                 </Link>
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={async () => {
+                    setProfileOpen(false);
+                    await signOut();
+                    router.replace('/login');
+                  }}
+                  className="w-full flex items-center gap-2 px-2.5 py-1.5 rounded-lg text-xs text-ink-primary hover:bg-surface-subtle transition-colors"
+                >
+                  <LogOut className="w-3.5 h-3.5 text-ink-secondary" />
+                  <span>Logout</span>
+                </button>
               </div>
             )}
           </div>

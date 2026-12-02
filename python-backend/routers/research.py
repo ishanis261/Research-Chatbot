@@ -14,7 +14,8 @@ from services.crossref_client import CrossrefClient
 from services.chat_researcher import ChatResearcherService, DocumentNotFoundError
 from services.gemini_researcher import GeminiServiceError
 from services.rate_limiter import rate_limit_dependency
-from services.security import log_sanitized_error
+from services.security import log_sanitized_error, AuthenticatedSupabaseUser
+from services.auth import require_supabase_user
 
 logger = logging.getLogger("researchmind.research_router")
 
@@ -68,6 +69,7 @@ async def search_academic_papers(
 @router.post("/chat", response_model=ChatResponse)
 async def chat_research_assistant(
     request: ChatRequest = Body(...),
+    user: AuthenticatedSupabaseUser = Depends(require_supabase_user),
     _: None = Depends(rate_limit_dependency("chat")),
 ):
     """
@@ -79,6 +81,13 @@ async def chat_research_assistant(
         raise HTTPException(status_code=400, detail="Message cannot be empty.")
 
     try:
+        if request.document_id:
+            doc = chat_researcher.doc_store.get_by_id(request.document_id)
+            if not doc:
+                raise HTTPException(status_code=404, detail="Selected document was not found.")
+            if doc.get("user_id") not in (None, user.user_id):
+                raise HTTPException(status_code=403, detail="You do not have access to this document.")
+
         response = await chat_researcher.handle_chat_message(
             message=request.message,
             domain=request.domain or "computer_science_ai",
