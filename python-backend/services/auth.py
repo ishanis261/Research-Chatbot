@@ -155,6 +155,8 @@ def verify_supabase_jwt(token: str) -> AuthenticatedUser:
                 signing_key.key,
                 algorithms=[alg],
                 audience="authenticated",
+                leeway=30,
+                options={"verify_iat": False},
             )
         elif alg == "HS256" and jwt_secret and not jwt_secret.startswith("your-legacy"):
             claims = jwt.decode(
@@ -162,6 +164,8 @@ def verify_supabase_jwt(token: str) -> AuthenticatedUser:
                 jwt_secret,
                 algorithms=["HS256"],
                 audience="authenticated",
+                leeway=30,
+                options={"verify_iat": False},
             )
     except jwt.ExpiredSignatureError:
         raise HTTPException(
