@@ -16,6 +16,7 @@ import {
 } from 'lucide-react';
 import { createClient, getSupabasePublicConfig } from '@/lib/supabase/client';
 import { DOMAIN_LIST } from '@/lib/domains';
+import { getRegistrationErrorMessage } from '@/lib/auth-errors';
 import { ResearchDomain } from '@/lib/types';
 import { Card } from '@/components/ui/Card';
 import { Button } from '@/components/ui/Button';
@@ -94,7 +95,12 @@ export default function RegisterPage() {
       });
 
       if (error) {
-        setErrorMessage(error.message || 'Registration failed.');
+        setErrorMessage(getRegistrationErrorMessage(error));
+        return;
+      }
+
+      if (data.user?.identities?.length === 0) {
+        setErrorMessage('An account with this email already exists. Please sign in instead.');
         return;
       }
 
@@ -104,11 +110,27 @@ export default function RegisterPage() {
         return;
       }
 
+      if (!data.user) {
+        setErrorMessage('Supabase did not return a user after registration. Please try again.');
+        return;
+      }
+
+      if (data.user.email_confirmed_at) {
+        setErrorMessage(
+          'Your email is already confirmed, but Supabase did not start a session. Please sign in.'
+        );
+        return;
+      }
+
       setConfirmationMessage(
-        'Account created! Please check your email inbox to confirm your address before signing in.'
+        'Account created! Please check your email inbox (and spam folder) for the confirmation link. You can sign in after confirming your email.'
       );
-    } catch {
-      setErrorMessage('Unable to register account right now. Please try again.');
+    } catch (error) {
+      setErrorMessage(
+        error instanceof Error
+          ? error.message
+          : 'Unable to register account right now. Please try again.'
+      );
     } finally {
       setIsSubmitting(false);
     }

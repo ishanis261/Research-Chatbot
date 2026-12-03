@@ -5,6 +5,7 @@ import Link from 'next/link';
 import { useRouter, useSearchParams } from 'next/navigation';
 import { Lock, Mail, AlertCircle, LogIn, Sparkles, ArrowRight } from 'lucide-react';
 import { createClient, getSupabasePublicConfig } from '@/lib/supabase/client';
+import { getLoginErrorMessage } from '@/lib/auth-errors';
 import { Card } from '@/components/ui/Card';
 import { Button } from '@/components/ui/Button';
 import { Badge } from '@/components/ui/Badge';
@@ -50,7 +51,7 @@ function LoginFormContent() {
       });
 
       if (error) {
-        setErrorMessage(error.message || 'Invalid email or password.');
+        setErrorMessage(getLoginErrorMessage(error));
         return;
       }
 
@@ -59,8 +60,12 @@ function LoginFormContent() {
         : '/dashboard';
       router.push(safeTarget);
       router.refresh();
-    } catch {
-      setErrorMessage('Unable to reach authentication service. Please try again.');
+    } catch (error) {
+      setErrorMessage(
+        error instanceof Error
+          ? error.message
+          : 'Unable to reach authentication service. Please try again.'
+      );
     } finally {
       setIsSubmitting(false);
     }
