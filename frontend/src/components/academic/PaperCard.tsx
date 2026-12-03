@@ -3,7 +3,8 @@
 import React, { useEffect, useState } from 'react';
 import { Paper, ResearchDomain } from '@/lib/types';
 import { DomainBadge } from './DomainBadge';
-import { formatNumber, generateBibTeX } from '@/lib/utils';
+import { formatNumber } from '@/lib/utils';
+import { CitationExportControls } from './CitationExportControls';
 import {
   buildSafeArxivUrl,
   buildSafeDoiUrl,
@@ -15,9 +16,6 @@ import {
   BookmarkCheck,
   ExternalLink,
   FileText,
-  Quote,
-  Check,
-  Copy,
   ChevronDown,
   ChevronUp,
   ShieldCheck,
@@ -41,8 +39,6 @@ export const PaperCard: React.FC<PaperCardProps> = ({
 }) => {
   const [isSaved, setIsSaved] = useState(paper.is_saved ?? false);
   const [showAbstract, setShowAbstract] = useState(false);
-  const [showBibTeX, setShowBibTeX] = useState(false);
-  const [copiedBib, setCopiedBib] = useState(false);
 
   useEffect(() => {
     setIsSaved(paper.is_saved ?? false);
@@ -51,13 +47,6 @@ export const PaperCard: React.FC<PaperCardProps> = ({
   const handleSave = () => {
     setIsSaved(!isSaved);
     if (onToggleSave) onToggleSave(paper.id);
-  };
-
-  const handleCopyBib = () => {
-    const bib = generateBibTeX(paper);
-    navigator.clipboard.writeText(bib);
-    setCopiedBib(true);
-    setTimeout(() => setCopiedBib(false), 2000);
   };
 
   const authorDisplay =
@@ -128,19 +117,7 @@ export const PaperCard: React.FC<PaperCardProps> = ({
               <Maximize2 className="w-3.5 h-3.5" />
             </button>
           )}
-          <button
-            type="button"
-            onClick={() => setShowBibTeX(!showBibTeX)}
-            className={`p-1.5 rounded-md transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40 ${
-              showBibTeX
-                ? 'bg-accent-soft text-accent'
-                : 'text-ink-muted hover:text-ink-primary hover:bg-surface-muted'
-            }`}
-            title="Export BibTeX Citation"
-            aria-label="Toggle BibTeX citation"
-          >
-            <Quote className="w-3.5 h-3.5" />
-          </button>
+          <CitationExportControls paper={paper} />
           <button
             type="button"
             onClick={handleSave}
@@ -274,36 +251,6 @@ export const PaperCard: React.FC<PaperCardProps> = ({
         </div>
       </div>
 
-      {/* Expandable BibTeX */}
-      {showBibTeX && (
-        <div className="p-3 bg-surface-subtle border border-border rounded-lg text-xs font-mono space-y-2">
-          <div className="flex items-center justify-between text-ink-secondary">
-            <span className="text-[10px] font-sans font-semibold uppercase tracking-wider">
-              BibTeX Citation
-            </span>
-            <button
-              type="button"
-              onClick={handleCopyBib}
-              className="inline-flex items-center gap-1 text-[11px] text-accent hover:text-accent-hover font-sans font-medium"
-            >
-              {copiedBib ? (
-                <>
-                  <Check className="w-3.5 h-3.5 text-status-success" />
-                  <span className="text-status-success">Copied</span>
-                </>
-              ) : (
-                <>
-                  <Copy className="w-3.5 h-3.5" />
-                  <span>Copy</span>
-                </>
-              )}
-            </button>
-          </div>
-          <pre className="overflow-x-auto text-ink-primary text-[11px] leading-relaxed max-h-40">
-            {generateBibTeX(paper)}
-          </pre>
-        </div>
-      )}
     </article>
   );
 };

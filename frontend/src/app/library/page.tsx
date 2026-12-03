@@ -13,6 +13,7 @@ import { PaperCard } from '@/components/academic/PaperCard';
 import { PaperDetailModal } from '@/components/academic/PaperDetailModal';
 import { DOMAIN_LIST } from '@/lib/domains';
 import { generateBibTeX } from '@/lib/utils';
+import { formatApa } from '@/lib/citations';
 import { Card } from '@/components/ui/Card';
 import { Button } from '@/components/ui/Button';
 import { Badge } from '@/components/ui/Badge';
@@ -109,14 +110,7 @@ export default function LibraryPage() {
   };
 
   const handleCopyAPA = () => {
-    const apaList = filteredPapers
-      .map((p) => {
-        const authors = p.authors.map((a) => a.name).join(', ');
-        return `${authors} (${p.publication_year}). ${p.title}. ${
-          p.journal_or_conference || 'Academic Repository'
-        }. https://doi.org/${p.doi || ''}`;
-      })
-      .join('\n\n');
+    const apaList = filteredPapers.map(formatApa).join('\n\n');
 
     navigator.clipboard.writeText(apaList);
     setCopiedAll(true);

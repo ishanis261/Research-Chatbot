@@ -80,6 +80,7 @@ class ChatRequest(BaseModel):
     message: str = Field(..., min_length=1, max_length=8000)
     domain: Optional[str] = "computer_science_ai"
     document_id: Optional[str] = None
+    project_id: Optional[str] = None
     workspace_id: Optional[str] = None
     workspace_title: Optional[str] = None
     session_id: Optional[str] = None

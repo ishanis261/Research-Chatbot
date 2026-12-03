@@ -33,6 +33,8 @@ import {
 import { DOMAIN_LIST, RESEARCH_DOMAINS } from '@/lib/domains';
 import {
   ChatHistoryEntry,
+  ChatQueryResponse,
+  ChatStreamResult,
   clearChatSessionMessagesApi,
   createChatSessionApi,
   deleteChatSessionApi,
@@ -40,6 +42,7 @@ import {
   listDocuments,
   listProjectsApi,
   sendChatQuery,
+  streamChatQuery,
   updateChatSessionApi,
 } from '@/lib/api';
 import {
@@ -109,6 +112,8 @@ export const ResearchChatWorkspace: React.FC<ResearchChatWorkspaceProps> = ({
   const [projects, setProjects] = useState<ProjectWorkspace[]>([]);
   const [inputValue, setInputValue] = useState('');
   const [isLoading, setIsLoading] = useState(false);
+  const [streamingContent, setStreamingContent] = useState('');
+  const [streamingStatus, setStreamingStatus] = useState('');
   const [showHistoryDrawer, setShowHistoryDrawer] = useState(false);
   const [selectedPaperForModal, setSelectedPaperForModal] = useState<Paper | null>(null);
   const [chatError, setChatError] = useState<{
@@ -258,6 +263,10 @@ export const ResearchChatWorkspace: React.FC<ResearchChatWorkspaceProps> = ({
   const activeWorkspace = selectedWorkspaceId
     ? projects.find((p) => p.id === selectedWorkspaceId) || null
     : null;
+  const projectDocuments = selectedWorkspaceId
+    ? documents.filter((doc) => doc.workspace_id === selectedWorkspaceId)
+    : documents;
+  const hasProjectDocuments = Boolean(activeWorkspace && projectDocuments.length > 0);
   const activeMeta =
     RESEARCH_DOMAINS[activeDomain] || RESEARCH_DOMAINS.computer_science_ai;
 
@@ -302,7 +311,7 @@ export const ResearchChatWorkspace: React.FC<ResearchChatWorkspaceProps> = ({
     }
 
     messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
-  }, [messages, isLoading, chatError, activeSessionId, hydrated]);
+  }, [messages, isLoading, chatError, activeSessionId, hydrated, streamingContent]);
 
   // Auto-grow textarea with multiline input
   useEffect(() => {
@@ -430,6 +439,7 @@ export const ResearchChatWorkspace: React.FC<ResearchChatWorkspaceProps> = ({
     const nextTitle = isFirstUserMsg
       ? generateSessionTitle(textToSend)
       : activeSession.title;
+    let localUserMessageId: string | null = null;
 
     if (isTempSessionId(effectiveSessionId) && user) {
       try {
@@ -447,8 +457,9 @@ export const ResearchChatWorkspace: React.FC<ResearchChatWorkspaceProps> = ({
 
     let workingSessions = sessions;
     if (!isRetry) {
+      localUserMessageId = `user-${Date.now()}`;
       const userMessage: ChatMessage = {
-        id: `user-${Date.now()}`,
+        id: localUserMessageId,
         session_id: effectiveSessionId,
         sender: 'user',
         content: textToSend,
@@ -483,22 +494,42 @@ export const ResearchChatWorkspace: React.FC<ResearchChatWorkspaceProps> = ({
     }
 
     isUserScrolledUpRef.current = false;
+    setStreamingContent('');
+    setStreamingStatus('Starting response...');
     setIsLoading(true);
 
     try {
-      const data = await sendChatQuery({
+      const chatPayload = {
         message: textToSend,
         domain: activeDomain,
         document_id: selectedDocId !== 'all' ? selectedDocId : null,
+        project_id:
+          hasProjectDocuments && selectedDocId === 'all'
+            ? activeWorkspace?.id || null
+            : null,
         workspace_id: activeWorkspace?.id || null,
         workspace_title: activeWorkspace?.title || null,
         session_id: isTempSessionId(effectiveSessionId) ? null : effectiveSessionId,
         is_retry: isRetry,
         history: historyPayload,
-      });
+      };
+      let data: ChatQueryResponse;
+      let streamResult: ChatStreamResult | null = null;
+      try {
+        streamResult = await streamChatQuery(chatPayload, {
+          onStatus: setStreamingStatus,
+          onToken: (token) =>
+            setStreamingContent((currentContent) => currentContent + token),
+        });
+        data = streamResult;
+      } catch {
+        setStreamingContent('');
+        setStreamingStatus('Streaming unavailable; retrying with standard chat...');
+        data = await sendChatQuery(chatPayload);
+      }
 
       const assistantMessage: ChatMessage = {
-        id: `assistant-${Date.now()}`,
+        id: streamResult?.assistant_message_id || `assistant-${Date.now()}`,
         session_id: effectiveSessionId,
         sender: 'assistant',
         content: data.reply,
@@ -533,7 +564,15 @@ export const ResearchChatWorkspace: React.FC<ResearchChatWorkspaceProps> = ({
           s.id === effectiveSessionId
             ? {
                 ...s,
-                messages: [...s.messages, assistantMessage],
+                messages: [
+                  ...s.messages.map((message) =>
+                    message.id === localUserMessageId &&
+                    streamResult?.user_message_id
+                      ? { ...message, id: streamResult.user_message_id }
+                      : message
+                  ),
+                  assistantMessage,
+                ],
                 updated_at: new Date().toISOString(),
               }
             : s
@@ -552,6 +591,8 @@ export const ResearchChatWorkspace: React.FC<ResearchChatWorkspaceProps> = ({
       });
     } finally {
       setIsLoading(false);
+      setStreamingContent('');
+      setStreamingStatus('');
     }
   };
 
@@ -758,8 +799,10 @@ export const ResearchChatWorkspace: React.FC<ResearchChatWorkspaceProps> = ({
                 }}
                 className="h-7 bg-surface-subtle border border-border rounded-md px-2 text-[11px] text-ink-primary focus:outline-none focus:border-accent max-w-[165px] sm:max-w-[210px] truncate"
               >
-                <option value="all">All Scholarly Sources</option>
-                {documents.map((doc) => {
+                <option value="all">
+                  {hasProjectDocuments ? 'All Project PDFs' : 'All Scholarly Sources'}
+                </option>
+                {projectDocuments.map((doc) => {
                   const title = doc.inferred_title || doc.title || doc.filename;
                   const pages = doc.pages ?? doc.total_pages ?? 0;
                   return (
@@ -780,8 +823,8 @@ export const ResearchChatWorkspace: React.FC<ResearchChatWorkspaceProps> = ({
                   onChange={(e) => {
                     const nextWs = e.target.value || null;
                     updateActiveSession(
-                      (s) => ({ ...s, workspace_id: nextWs }),
-                      { workspace_id: nextWs }
+                      (s) => ({ ...s, workspace_id: nextWs, document_id: 'all' }),
+                      { workspace_id: nextWs, document_id: 'all' }
                     );
                   }}
                   className="h-7 bg-surface-subtle border border-border rounded-md px-2 text-[11px] text-ink-primary focus:outline-none focus:border-accent max-w-[175px] truncate"
@@ -1113,23 +1156,40 @@ export const ResearchChatWorkspace: React.FC<ResearchChatWorkspaceProps> = ({
                   <span className="text-[10px] font-semibold text-ink-primary px-1 mb-1">
                     ResearchMind AI
                   </span>
-                  <div className="px-3.5 py-2.5 rounded-2xl rounded-bl-sm bg-surface border border-border shadow-subtle flex items-center gap-2.5">
-                    <span className="flex items-center gap-1" aria-hidden="true">
-                      <span className="w-1.5 h-1.5 rounded-full bg-accent animate-bounce" />
-                      <span
-                        className="w-1.5 h-1.5 rounded-full bg-accent animate-bounce"
-                        style={{ animationDelay: '150ms' }}
-                      />
-                      <span
-                        className="w-1.5 h-1.5 rounded-full bg-accent animate-bounce"
-                        style={{ animationDelay: '300ms' }}
-                      />
-                    </span>
-                    <span className="text-[11px] text-ink-secondary">
-                      {activeDoc
-                        ? `Reading ${activeDoc.filename}...`
-                        : 'Synthesizing response...'}
-                    </span>
+                  <div
+                    className={`px-3.5 py-2.5 rounded-2xl rounded-bl-sm bg-surface border border-border shadow-subtle ${
+                      streamingContent ? 'flex flex-col items-start gap-2' : 'flex items-center gap-2.5'
+                    }`}
+                    aria-live="polite"
+                  >
+                    {streamingContent ? (
+                      <>
+                        <MarkdownRenderer content={streamingContent} />
+                        <span className="text-[10px] text-ink-muted">
+                          {streamingStatus || 'Receiving response...'}
+                        </span>
+                      </>
+                    ) : (
+                      <>
+                        <span className="flex items-center gap-1" aria-hidden="true">
+                          <span className="w-1.5 h-1.5 rounded-full bg-accent animate-bounce" />
+                          <span
+                            className="w-1.5 h-1.5 rounded-full bg-accent animate-bounce"
+                            style={{ animationDelay: '150ms' }}
+                          />
+                          <span
+                            className="w-1.5 h-1.5 rounded-full bg-accent animate-bounce"
+                            style={{ animationDelay: '300ms' }}
+                          />
+                        </span>
+                        <span className="text-[11px] text-ink-secondary">
+                          {streamingStatus ||
+                            (activeDoc
+                              ? `Reading ${activeDoc.filename}...`
+                              : 'Synthesizing response...')}
+                        </span>
+                      </>
+                    )}
                   </div>
                 </div>
               </div>

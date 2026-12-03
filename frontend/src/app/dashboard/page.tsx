@@ -19,11 +19,6 @@ import {
   Globe,
   ShieldCheck,
 } from 'lucide-react';
-import {
-  MOCK_PAPERS,
-  MOCK_PROJECTS,
-  MOCK_UPLOADED_DOCS,
-} from '@/lib/mock-data';
 import { formatWelcomeGreeting } from '@/lib/user-profile';
 import { useAuthProfile } from '@/components/auth/AuthProfileProvider';
 import { PaperCard } from '@/components/academic/PaperCard';
@@ -126,7 +121,7 @@ export default function DashboardPage() {
       ? filteredSaved
       : savedPapers.length > 0
       ? savedPapers.slice(0, 4)
-      : MOCK_PAPERS.filter((p) => p.domain === activeDomain).slice(0, 3);
+      : [];
 
   const handleHeroSearch = (e: React.FormEvent) => {
     e.preventDefault();
@@ -458,12 +453,12 @@ export default function DashboardPage() {
           <div className="flex items-center justify-between flex-wrap gap-2">
             <div>
               <h2 className="text-sm font-semibold text-ink-primary">
-                {savedPapers.length > 0 ? 'Your Saved Literature' : 'Featured Academic Literature'}
+                Your Saved Literature
               </h2>
               <p className="text-xs text-ink-secondary">
                 {savedPapers.length > 0
                   ? `Showing your saved papers in ${activeMeta.label}`
-                  : `Showing sample papers in ${activeMeta.label} — save papers from Discover to build your library`}
+                  : 'Papers you save from Discover will appear here.'}
               </p>
             </div>
             <Link
@@ -475,13 +470,25 @@ export default function DashboardPage() {
           </div>
 
           <div className="space-y-3">
-            {displayPapers.map((paper) => (
-              <PaperCard
-                key={paper.id}
-                paper={paper}
-                onSelectPaper={(p) => setSelectedPaper(p)}
-              />
-            ))}
+            {displayPapers.length > 0 ? (
+              displayPapers.map((paper) => (
+                <PaperCard
+                  key={paper.id}
+                  paper={paper}
+                  onSelectPaper={(p) => setSelectedPaper(p)}
+                />
+              ))
+            ) : (
+              <Card className="p-5 text-sm text-ink-secondary">
+                <p>Your library is empty.</p>
+                <Link
+                  href="/discover"
+                  className="mt-2 inline-flex items-center gap-1 text-xs font-medium text-accent hover:underline"
+                >
+                  Discover papers <ArrowRight className="w-3 h-3" />
+                </Link>
+              </Card>
+            )}
           </div>
         </div>
       </div>

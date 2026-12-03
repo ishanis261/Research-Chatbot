@@ -377,7 +377,18 @@ async def test_multi_user_isolation_and_full_persistence_flow():
     os.environ["SUPABASE_JWT_SECRET"] = TEST_JWT_SECRET
 
     fake_db = _InMemorySupabaseBackend()
-    fake_repo = SupabaseRepository(client_factory=fake_db.client_for)
+
+    class _FakeEmbeddingService:
+        def embed_texts(self, texts):
+            return [[0.1] * 768 for _ in texts]
+
+        def embed_query(self, _query):
+            return [0.2] * 768
+
+    fake_repo = SupabaseRepository(
+        client_factory=fake_db.client_for,
+        embedding_service=_FakeEmbeddingService(),
+    )
 
     orig_ws_store = ws_router.supabase_store
     orig_pdf_store = pdf_router.supabase_store
@@ -520,6 +531,30 @@ async def test_multi_user_isolation_and_full_persistence_flow():
             assert pdf_res.status_code == 200, pdf_res.text
             doc_id = pdf_res.json()["id"]
             assert any(p.startswith(f"{USER_A}/{doc_id}/") for p in fake_db.storage["research-pdfs"])
+            assert fake_db.tables["paper_chunks"]
+            assert len(fake_db.tables["paper_chunks"][0]["embedding"]) == 768
+
+            class _FailingEmbeddingService:
+                def embed_texts(self, _texts):
+                    raise RuntimeError("Embedding provider unavailable")
+
+            fake_repo._embedding_service = _FailingEmbeddingService()
+            upload_without_embeddings = await client.post(
+                "/pdf/parse",
+                headers=hdr_a,
+                files={"file": ("fallback.pdf", _make_pdf_bytes(), "application/pdf")},
+                data={"domain": "biotechnology", "workspace_id": ws_id},
+            )
+            assert upload_without_embeddings.status_code == 200
+            fallback_doc_id = upload_without_embeddings.json()["id"]
+            fallback_chunks = [
+                chunk
+                for chunk in fake_db.tables["paper_chunks"]
+                if chunk["paper_id"] == fallback_doc_id
+            ]
+            assert fallback_chunks
+            assert all(chunk["embedding"] is None for chunk in fallback_chunks)
+            fake_repo._embedding_service = _FakeEmbeddingService()
 
             dl_a = await client.get(f"/pdf/documents/{doc_id}/download-url", headers=hdr_a)
             assert dl_a.status_code == 200
@@ -569,6 +604,11 @@ async def test_multi_user_isolation_and_full_persistence_flow():
                 json={"message": "Steal context", "domain": "biotechnology", "session_id": sess_id, "history": []},
             )
             assert b_hijack.status_code == 404
+
+            await client.delete(
+                f"/pdf/documents/{fallback_doc_id}",
+                headers=hdr_a,
+            )
 
             # Delete PDF cleans up both DB & private storage object
             del_pdf = await client.delete(f"/pdf/documents/{doc_id}", headers=hdr_a)

@@ -20,6 +20,7 @@ from typing import Any, Callable, Dict, List, Optional
 from fastapi import HTTPException
 
 from services.auth import AuthenticatedUser, create_user_scoped_client
+from services.gemini_content import GoogleGenAIContentService
 from services.security import log_sanitized_error, sanitize_upload_filename
 
 logger = logging.getLogger("researchmind.supabase_store")
@@ -69,7 +70,13 @@ def _sanitize_avatar_url(raw_url: Optional[str]) -> Optional[str]:
     return cleaned
 
 
-def _score_chunks(chunks: List[Dict[str, Any]], query: str, top_k: int = 5, max_total_chars: int = 6000) -> List[Dict[str, Any]]:
+def _score_chunks(
+    chunks: List[Dict[str, Any]],
+    query: str,
+    top_k: int = 5,
+    max_total_chars: int = 6000,
+    vector_similarity_scores: Optional[Dict[str, float]] = None,
+) -> List[Dict[str, Any]]:
     """Ranks document chunks using keyword, section, bigram, and explicit page anchors."""
     q_lower = (query or "").lower()
     query_words = [w for w in re.findall(r"\w+", q_lower) if len(w) >= 2]
@@ -106,6 +113,25 @@ def _score_chunks(chunks: List[Dict[str, Any]], query: str, top_k: int = 5, max_
             score += 15.0
         scored.append((score, ch.get("chunk_index", 0), ch))
 
+    if vector_similarity_scores:
+        max_keyword_score = max((score for score, _, _ in scored), default=0.0)
+        hybrid_scored = []
+        for keyword_score, chunk_index, chunk in scored:
+            chunk_id = str(chunk.get("id") or "")
+            similarity = vector_similarity_scores.get(chunk_id)
+            if similarity is None:
+                semantic_score = 0.0
+            else:
+                semantic_score = max(0.0, min(1.0, (similarity - 0.65) / 0.35))
+            keyword_score_normalized = (
+                keyword_score / max_keyword_score if max_keyword_score > 0 else 0.0
+            )
+            combined_score = (
+                0.45 * keyword_score_normalized + 0.55 * semantic_score
+            )
+            hybrid_scored.append((combined_score, chunk_index, chunk))
+        scored = hybrid_scored
+
     scored.sort(key=lambda x: (-x[0], x[1]))
 
     selected: List[Dict[str, Any]] = []
@@ -131,8 +157,13 @@ def _score_chunks(chunks: List[Dict[str, Any]], query: str, top_k: int = 5, max_
 class SupabaseRepository:
     """User-isolated persistence layer backed by Supabase PostgreSQL & Storage."""
 
-    def __init__(self, client_factory: Optional[Callable[[AuthenticatedUser], Any]] = None):
+    def __init__(
+        self,
+        client_factory: Optional[Callable[[AuthenticatedUser], Any]] = None,
+        embedding_service: Optional[Any] = None,
+    ):
         self._client_factory = client_factory
+        self._embedding_service = embedding_service or GoogleGenAIContentService()
 
     def _client(self, user: AuthenticatedUser) -> Any:
         if self._client_factory is not None:
@@ -777,6 +808,23 @@ class SupabaseRepository:
 
         # 2. Insert paper metadata row
         chunks = parsed_result.get("chunks") or []
+        chunk_embeddings: Optional[List[List[float]]] = None
+        if chunks:
+            try:
+                chunk_embeddings = self._embedding_service.embed_texts(
+                    [str(chunk.get("content") or "") for chunk in chunks]
+                )
+                if len(chunk_embeddings) != len(chunks):
+                    raise ValueError("Gemini returned an incomplete chunk embedding set.")
+            except Exception as exc:
+                chunk_embeddings = None
+                log_sanitized_error(
+                    logger,
+                    "PDF chunk embedding failed; saving chunks without embeddings",
+                    exc,
+                    level=logging.WARNING,
+                )
+
         parsed_metadata = {
             "filename": safe_name,
             "size_bytes": len(pdf_bytes),
@@ -827,6 +875,11 @@ class SupabaseRepository:
                         "content": str(ch.get("content") or ""),
                         "token_count": int(ch.get("token_count") or len(str(ch.get("content") or "").split())),
                         "metadata": {"filename": safe_name},
+                        "embedding": (
+                            chunk_embeddings[idx]
+                            if chunk_embeddings is not None
+                            else None
+                        ),
                     }
                     for idx, ch in enumerate(chunks)
                 ]
@@ -948,7 +1001,40 @@ class SupabaseRepository:
             .execute()
         )
         all_chunks = chunks_res.data or []
-        selected = _score_chunks(all_chunks, query, top_k=top_k, max_total_chars=max_total_chars)
+        vector_similarity_scores: Dict[str, float] = {}
+        if all_chunks:
+            try:
+                query_embedding = self._embedding_service.embed_query(query)
+                vector_res = sb.rpc(
+                    "match_paper_chunks",
+                    {
+                        "query_embedding": query_embedding,
+                        "match_threshold": 0.65,
+                        "match_count": max(top_k * 4, 20),
+                        "target_paper_id": doc_id,
+                    },
+                ).execute()
+                for match in (vector_res.data or []):
+                    chunk_id = str(match.get("id") or "")
+                    if chunk_id:
+                        vector_similarity_scores[chunk_id] = float(
+                            match.get("similarity") or 0.0
+                        )
+            except Exception as exc:
+                log_sanitized_error(
+                    logger,
+                    "Vector PDF retrieval failed; falling back to keyword retrieval",
+                    exc,
+                    level=logging.WARNING,
+                )
+
+        selected = _score_chunks(
+            all_chunks,
+            query,
+            top_k=top_k,
+            max_total_chars=max_total_chars,
+            vector_similarity_scores=vector_similarity_scores or None,
+        )
         title = doc.get("title") or doc.get("filename") or "Uploaded Document"
 
         citations = []
@@ -980,56 +1066,119 @@ class SupabaseRepository:
             "pages_referenced": pages_referenced,
         }
 
-    def answer_document_question(
-        self, user: AuthenticatedUser, doc_id: str, question: str
+    def get_project_relevant_context(
+        self,
+        user: AuthenticatedUser,
+        project_id: str,
+        query: str,
+        top_k: int = 5,
+        max_total_chars: int = 6000,
     ) -> Dict[str, Any]:
-        ctx = self.get_relevant_context(user, doc_id, question, top_k=3)
-        doc = ctx["document"]
-        title = ctx["document_title"]
-        chunks = ctx["chunks"]
-        citations = ctx["citations"]
-        page_refs = ctx["pages_referenced"] or [1]
-        page_str = ", ".join(f"Page {p}" for p in page_refs)
-        relevant_text = " ".join(c.get("content", "") for c in chunks)
-        q_lower = question.lower()
+        project = self.verify_workspace_ownership(user, project_id)
+        sb = self._client(user)
+        papers_res = (
+            sb.table("papers")
+            .select("id, title, authors, domain, parsed_metadata")
+            .eq("user_id", user.id)
+            .eq("workspace_id", project_id)
+            .eq("is_uploaded_pdf", True)
+            .execute()
+        )
+        papers = papers_res.data or []
+        paper_titles = {
+            str(paper["id"]): str(paper.get("title") or "Uploaded Document")
+            for paper in papers
+            if paper.get("id")
+        }
+        paper_ids = list(paper_titles)
+        if not paper_ids:
+            return {
+                "project_title": project.get("title") or "Research Project",
+                "domain": project.get("domain"),
+                "documents": [],
+                "chunks": [],
+                "citations": [],
+                "pages_referenced": [],
+            }
 
-        if "method" in q_lower or "design" in q_lower or "protocol" in q_lower:
-            ans = (
-                f"**Methodological Framework (Grounded in {title}):**\n\n"
-                f"{doc.get('key_methodology') or relevant_text[:400]}\n\n"
-                f"As documented in **[{title}, {page_str}]**, the protocol details above are extracted directly from the uploaded PDF."
+        chunks_res = (
+            sb.table("paper_chunks")
+            .select("id, paper_id, section_name, page_number, chunk_index, content")
+            .in_("paper_id", paper_ids)
+            .order("chunk_index")
+            .execute()
+        )
+        all_chunks = chunks_res.data or []
+        for chunk in all_chunks:
+            chunk["paper_title"] = paper_titles.get(
+                str(chunk.get("paper_id")), "Uploaded Document"
             )
-        elif any(k in q_lower for k in ("result", "finding", "cmax", "auc", "metric")):
-            ans = (
-                f"**Key Findings & Empirical Results (from {title}):**\n\n"
-                f"{doc.get('main_findings') or relevant_text[:400]}\n\n"
-                f"Details are grounded across **[{title}, {page_str}]**."
-            )
-        elif any(k in q_lower for k in ("summary", "overview", "what is")):
-            takeaways = "\n".join(f"- {t}" for t in (doc.get("key_takeaways") or []))
-            ans = (
-                f"**Executive Summary of {title}:**\n\n"
-                f"{doc.get('executive_summary') or relevant_text[:400]}\n\n"
-                + (f"**Core Takeaways:**\n{takeaways}\n\n" if takeaways else "")
-                + f"*Source: Extracted directly from {doc.get('filename', 'uploaded PDF')} ({doc.get('pages', 1)} pages, {page_str}).*"
-            )
-        else:
-            ans = (
-                f"Based on the analysis of **{title}** (reviewing **{page_str}**):\n\n"
-                f"{relevant_text[:600] if relevant_text else doc.get('executive_summary', '')}\n\n"
-                "This answer is grounded in indexed passages from your private PDF."
+
+        vector_similarity_scores: Dict[str, float] = {}
+        if all_chunks:
+            try:
+                query_embedding = self._embedding_service.embed_query(query)
+                vector_res = sb.rpc(
+                    "match_paper_chunks",
+                    {
+                        "query_embedding": query_embedding,
+                        "match_threshold": 0.65,
+                        "match_count": max(top_k * 4, 20),
+                        "target_workspace_id": project_id,
+                    },
+                ).execute()
+                for match in (vector_res.data or []):
+                    chunk_id = str(match.get("id") or "")
+                    if chunk_id:
+                        vector_similarity_scores[chunk_id] = float(
+                            match.get("similarity") or 0.0
+                        )
+            except Exception as exc:
+                log_sanitized_error(
+                    logger,
+                    "Project vector retrieval failed; falling back to keyword retrieval",
+                    exc,
+                    level=logging.WARNING,
+                )
+
+        selected = _score_chunks(
+            all_chunks,
+            query,
+            top_k=top_k,
+            max_total_chars=max_total_chars,
+            vector_similarity_scores=vector_similarity_scores or None,
+        )
+        citations = []
+        pages_referenced = []
+        for chunk in selected:
+            page_number = chunk.get("page_number")
+            if isinstance(page_number, int) and page_number not in pages_referenced:
+                pages_referenced.append(page_number)
+            excerpt = (chunk.get("content") or "").strip()
+            if len(excerpt) > 220:
+                excerpt = excerpt[:220].rstrip() + "..."
+            paper_title = chunk.get("paper_title") or "Uploaded Document"
+            citations.append(
+                {
+                    "id": f"project-cite-{chunk.get('id') or len(citations)}",
+                    "chunk_uuid": chunk.get("id"),
+                    "paper_id": chunk.get("paper_id"),
+                    "paper_title": paper_title,
+                    "source_title": str(paper_title),
+                    "page_number": page_number,
+                    "section_name": chunk.get("section_name") or "Content",
+                    "exact_quote": excerpt,
+                    "verification_status": "verified_chunk",
+                }
             )
 
         return {
-            "answer": ans,
+            "project_title": project.get("title") or "Research Project",
+            "domain": project.get("domain"),
+            "documents": papers,
+            "chunks": selected,
             "citations": citations,
-            "followups": [
-                f"What specific analytical techniques were used in {title}?",
-                "What limitations or assumptions are noted in this document?",
-            ],
-            "document_title": title,
-            "document_id": doc_id,
-            "pages_referenced": page_refs,
+            "pages_referenced": pages_referenced,
         }
 
     # -------------------------------------------------------------------------
@@ -1229,13 +1378,14 @@ class SupabaseRepository:
         document_id: Optional[str] = None,
         workspace_id: Optional[str] = None,
         save_user_message: bool = True,
-    ) -> None:
+    ) -> Dict[str, Optional[str]]:
         sess = self.verify_chat_session_ownership(user, session_id)
         sb = self._client(user)
         now_iso = datetime.now(timezone.utc).isoformat()
+        user_message_id: Optional[str] = None
 
         if save_user_message:
-            sb.table("chat_messages").insert(
+            user_res = sb.table("chat_messages").insert(
                 {
                     "session_id": session_id,
                     "sender": "user",
@@ -1249,6 +1399,7 @@ class SupabaseRepository:
                     },
                 }
             ).execute()
+            user_message_id = (user_res.data or [{}])[0].get("id")
 
         assistant_meta = {
             "domain": domain,
@@ -1313,6 +1464,11 @@ class SupabaseRepository:
         sb.table("chat_sessions").update(session_updates).eq("id", session_id).eq(
             "user_id", user.id
         ).execute()
+        return {
+            "session_id": session_id,
+            "user_message_id": user_message_id,
+            "assistant_message_id": created_msg_id,
+        }
 
     def clear_chat_session_messages(self, user: AuthenticatedUser, session_id: str) -> bool:
         self.verify_chat_session_ownership(user, session_id)

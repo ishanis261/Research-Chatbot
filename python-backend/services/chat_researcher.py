@@ -3,22 +3,22 @@ Chat Researcher Service for ResearchMind AI.
 Orchestrates:
 1. Natural-language intent & filter extraction (year, author, topic, related work)
 2. Selective multi-source scholarly retrieval via AcademicAggregator
-3. Grounded uploaded PDF chunk retrieval via DocumentStore
+3. Grounded uploaded PDF chunk retrieval via the authenticated Supabase repository
 4. Real AI synthesis via GeminiResearcherService (google-genai)
 """
 
 import asyncio
 import re
-from typing import Any, Dict, List, Optional
+from typing import Any, Awaitable, Callable, Dict, List, Optional
 
 from fastapi import HTTPException
 
 from services.aggregator import AcademicAggregator
 from services.auth import AuthenticatedUser
-from services.doc_store import DocumentStore, document_store as default_doc_store
 from services.gemini_researcher import (
     GeminiResearcherService,
     ResearchContext,
+    GeminiSynthesisResult,
 )
 from services.models import Author, ChatCitation, ChatResponse, NormalizedPaper
 from services.supabase_store import SupabaseRepository, supabase_store as default_supabase_store
@@ -26,6 +26,9 @@ from services.supabase_store import SupabaseRepository, supabase_store as defaul
 
 class DocumentNotFoundError(Exception):
     """Raised when a caller requests a document_id that does not exist."""
+
+class ProjectNotFoundError(Exception):
+    """Raised when a caller requests a project that does not exist or is not owned."""
 
 
 RETRIEVAL_CUE_PATTERNS = [
@@ -53,12 +56,10 @@ class ChatResearcherService:
         self,
         aggregator: Optional[AcademicAggregator] = None,
         ai_service: Optional[GeminiResearcherService] = None,
-        doc_store: Optional[DocumentStore] = None,
         supabase_repo: Optional[SupabaseRepository] = None,
     ):
         self.aggregator = aggregator or AcademicAggregator()
         self.ai_service = ai_service or GeminiResearcherService()
-        self.doc_store = doc_store or default_doc_store
         self.supabase_repo = supabase_repo or default_supabase_store
 
     def parse_intent_and_filters(self, prompt: str) -> Dict[str, Any]:
@@ -279,11 +280,14 @@ class ChatResearcherService:
         workspace_id: Optional[str] = None,
         workspace_title: Optional[str] = None,
         current_user: Optional[AuthenticatedUser] = None,
+        project_id: Optional[str] = None,
+        status_callback: Optional[Callable[[str], Awaitable[None]]] = None,
+        token_callback: Optional[Callable[[str], Awaitable[None]]] = None,
     ) -> ChatResponse:
         """
         Coordinates research inquiry:
         1. If document_id is explicitly selected, retrieves relevant PDF chunks and grounds Gemini in them
-           (enforcing Supabase ownership when an authenticated user is present).
+           through the authenticated Supabase repository.
         2. Otherwise, checks whether scholarly retrieval is warranted; if so, fetches deduplicated papers via AcademicAggregator.
         3. Generates the final academic answer via GeminiResearcherService.
         """
@@ -291,30 +295,29 @@ class ChatResearcherService:
 
         # --- Branch 1: Selected Uploaded PDF Document ---
         if document_id and document_id.strip():
-            target_doc_id = document_id.strip()
-            if current_user is not None:
-                try:
-                    doc_ctx = await asyncio.to_thread(
-                        self.supabase_repo.get_relevant_context,
-                        current_user,
-                        target_doc_id,
-                        message,
-                        5,
-                        6000,
-                    )
-                except HTTPException as exc:
-                    if exc.status_code == 404:
-                        raise DocumentNotFoundError(
-                            f"Uploaded document '{target_doc_id}' was not found."
-                        ) from exc
-                    raise
-            else:
-                doc_ctx = self.doc_store.get_relevant_context(
-                    doc_id=target_doc_id,
-                    query=message,
-                    top_k=5,
-                    max_total_chars=6000,
+            if current_user is None:
+                raise HTTPException(
+                    status_code=401,
+                    detail="Authentication is required to access uploaded documents.",
                 )
+            if status_callback:
+                await status_callback("Searching uploaded PDFs...")
+            target_doc_id = document_id.strip()
+            try:
+                doc_ctx = await asyncio.to_thread(
+                    self.supabase_repo.get_relevant_context,
+                    current_user,
+                    target_doc_id,
+                    message,
+                    5,
+                    6000,
+                )
+            except HTTPException as exc:
+                if exc.status_code == 404:
+                    raise DocumentNotFoundError(
+                        f"Uploaded document '{target_doc_id}' was not found."
+                    ) from exc
+                raise
             if not doc_ctx:
                 raise DocumentNotFoundError(
                     f"Uploaded document '{target_doc_id}' was not found."
@@ -385,7 +388,9 @@ class ChatResearcherService:
                 retrieval_mode="pdf_document",
                 filters_detected=filters_detected,
             )
-            synthesis = await self.ai_service.generate_research_response(ai_ctx)
+            if status_callback:
+                await status_callback("Synthesizing response...")
+            synthesis = await self._generate_response(ai_ctx, token_callback)
 
             return ChatResponse(
                 reply=synthesis.reply,
@@ -403,6 +408,88 @@ class ChatResearcherService:
                 filters_detected=filters_detected,
             )
 
+        # --- Branch 2: All uploaded PDFs in an authenticated project ---
+        if project_id and project_id.strip():
+            if current_user is None:
+                raise ProjectNotFoundError("Project retrieval requires an authenticated user.")
+            if status_callback:
+                await status_callback("Searching uploaded PDFs...")
+            target_project_id = project_id.strip()
+            try:
+                project_ctx = await asyncio.to_thread(
+                    self.supabase_repo.get_project_relevant_context,
+                    current_user,
+                    target_project_id,
+                    message,
+                    5,
+                    6000,
+                )
+            except HTTPException as exc:
+                if exc.status_code == 404:
+                    raise ProjectNotFoundError(
+                        f"Project '{target_project_id}' was not found."
+                    ) from exc
+                raise
+
+            chunks = project_ctx["chunks"]
+            citations = [
+                ChatCitation(
+                    id=c["id"],
+                    source_title=c["source_title"],
+                    page_number=c.get("page_number"),
+                    section_name=c.get("section_name"),
+                    exact_quote=c.get("exact_quote"),
+                    verification_status=c.get("verification_status", "verified_chunk"),
+                )
+                for c in project_ctx["citations"]
+            ]
+            sources = [
+                {
+                    "type": "uploaded_pdf",
+                    "document_id": c.get("paper_id"),
+                    "document_title": c.get("paper_title"),
+                    "page_number": c.get("page_number"),
+                    "section": c.get("section_name"),
+                    "excerpt": c.get("exact_quote"),
+                }
+                for c in project_ctx["citations"]
+            ]
+            project_title = project_ctx["project_title"]
+            filters_detected = {
+                "project_document_mode": True,
+                "project_id": target_project_id,
+                "project_title": project_title,
+                "pages_referenced": project_ctx["pages_referenced"],
+            }
+            ai_ctx = ResearchContext(
+                question=message,
+                domain=project_ctx.get("domain") or domain,
+                history=clean_history,
+                document_chunks=chunks,
+                project_title=project_title,
+                workspace_id=target_project_id,
+                workspace_title=project_title,
+                retrieval_mode="project_documents",
+                filters_detected=filters_detected,
+            )
+            if status_callback:
+                await status_callback("Synthesizing response...")
+            synthesis = await self._generate_response(ai_ctx, token_callback)
+            return ChatResponse(
+                reply=synthesis.reply,
+                citations=citations,
+                sources=sources,
+                followups=synthesis.followups,
+                has_medical_content=synthesis.has_medical_content,
+                is_suggestion=synthesis.is_suggestion,
+                retrieval_mode="project_documents",
+                model_used=synthesis.model_used,
+                finish_reason=synthesis.finish_reason,
+                is_complete=synthesis.is_complete,
+                continuation_count=synthesis.continuation_count,
+                filters_detected=filters_detected,
+            )
+
         # --- Branch 2: Literature Retrieval vs. General Academic Assistance ---
         filters = self.parse_intent_and_filters(message)
         needs_retrieval = self.should_retrieve_literature(message, filters)
@@ -413,6 +500,8 @@ class ChatResearcherService:
         retrieval_mode = "general_knowledge"
 
         if needs_retrieval:
+            if status_callback:
+                await status_callback("Searching academic databases...")
             clean_query = filters["clean_query"]
             search_res = await self.aggregator.search(
                 query=clean_query,
@@ -458,7 +547,9 @@ class ChatResearcherService:
             sources_contacted=sources_contacted,
             source_errors=source_errors,
         )
-        synthesis = await self.ai_service.generate_research_response(ai_ctx)
+        if status_callback:
+            await status_callback("Synthesizing response...")
+        synthesis = await self._generate_response(ai_ctx, token_callback)
 
         return ChatResponse(
             reply=synthesis.reply,
@@ -475,3 +566,14 @@ class ChatResearcherService:
             continuation_count=synthesis.continuation_count,
             filters_detected=filters,
         )
+
+    async def _generate_response(
+        self,
+        context: ResearchContext,
+        token_callback: Optional[Callable[[str], Awaitable[None]]],
+    ) -> GeminiSynthesisResult:
+        if token_callback:
+            return await self.ai_service.generate_research_response(
+                context, token_callback=token_callback
+            )
+        return await self.ai_service.generate_research_response(context)

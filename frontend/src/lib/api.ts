@@ -365,6 +365,7 @@ export interface ChatQueryPayload {
   message: string;
   domain?: ResearchDomain | string;
   document_id?: string | null;
+  project_id?: string | null;
   workspace_id?: string | null;
   workspace_title?: string | null;
   session_id?: string | null;
@@ -388,24 +389,55 @@ export interface ChatQueryResponse {
   filters_detected: Record<string, unknown>;
 }
 
+export interface ChatStreamResult extends ChatQueryResponse {
+  session_id: string | null;
+  user_message_id: string | null;
+  assistant_message_id: string | null;
+}
+
+export interface ChatStreamCallbacks {
+  onStatus: (message: string) => void;
+  onToken: (text: string) => void;
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function normalizeChatResponse(raw: Record<string, unknown>): ChatQueryResponse {
+  if (typeof raw.reply !== 'string') {
+    throw new ApiError('Chat response did not contain a valid reply.');
+  }
+  return {
+    reply: raw.reply,
+    papers: Array.isArray(raw.papers)
+      ? raw.papers.filter(isRecord).map(normalizePaper)
+      : [],
+    citations: Array.isArray(raw.citations)
+      ? raw.citations.filter(isRecord) as unknown as VerifiedCitation[]
+      : [],
+    sources: Array.isArray(raw.sources)
+      ? raw.sources.filter(isRecord)
+      : [],
+    followups: Array.isArray(raw.followups)
+      ? raw.followups.filter((value): value is string => typeof value === 'string')
+      : [],
+    has_medical_content: Boolean(raw.has_medical_content),
+    is_suggestion: Boolean(raw.is_suggestion),
+    retrieval_mode: typeof raw.retrieval_mode === 'string' ? raw.retrieval_mode : null,
+    model_used: typeof raw.model_used === 'string' ? raw.model_used : null,
+    finish_reason: typeof raw.finish_reason === 'string' ? raw.finish_reason : null,
+    is_complete: typeof raw.is_complete === 'boolean' ? raw.is_complete : true,
+    continuation_count:
+      typeof raw.continuation_count === 'number' ? raw.continuation_count : 0,
+    filters_detected: isRecord(raw.filters_detected) ? raw.filters_detected : {},
+  };
+}
+
 export async function sendChatQuery(
   payload: ChatQueryPayload
 ): Promise<ChatQueryResponse> {
-  const raw = await apiFetch<{
-    reply: string;
-    papers?: Record<string, unknown>[];
-    citations?: VerifiedCitation[];
-    sources?: Record<string, unknown>[];
-    followups?: string[];
-    has_medical_content?: boolean;
-    is_suggestion?: boolean;
-    retrieval_mode?: string | null;
-    model_used?: string | null;
-    finish_reason?: string | null;
-    is_complete?: boolean;
-    continuation_count?: number;
-    filters_detected?: Record<string, unknown>;
-  }>('/api/research/chat', {
+  const raw = await apiFetch<Record<string, unknown>>('/api/research/chat', {
     method: 'POST',
     timeoutMs: CHAT_API_TIMEOUT_MS,
     headers: { 'Content-Type': 'application/json' },
@@ -413,6 +445,7 @@ export async function sendChatQuery(
       message: payload.message,
       domain: payload.domain || 'computer_science_ai',
       document_id: payload.document_id ?? null,
+      project_id: payload.project_id ?? null,
       workspace_id: payload.workspace_id ?? null,
       workspace_title: payload.workspace_title ?? null,
       session_id: payload.session_id ?? null,
@@ -421,21 +454,151 @@ export async function sendChatQuery(
     }),
   });
 
-  return {
-    reply: raw.reply,
-    papers: Array.isArray(raw.papers) ? raw.papers.map(normalizePaper) : [],
-    citations: Array.isArray(raw.citations) ? raw.citations : [],
-    sources: Array.isArray(raw.sources) ? raw.sources : [],
-    followups: Array.isArray(raw.followups) ? raw.followups : [],
-    has_medical_content: Boolean(raw.has_medical_content),
-    is_suggestion: Boolean(raw.is_suggestion),
-    retrieval_mode: raw.retrieval_mode ?? null,
-    model_used: raw.model_used ?? null,
-    finish_reason: raw.finish_reason ?? null,
-    is_complete: raw.is_complete ?? true,
-    continuation_count: raw.continuation_count ?? 0,
-    filters_detected: raw.filters_detected || {},
-  };
+  return normalizeChatResponse(raw);
+}
+
+export async function streamChatQuery(
+  payload: ChatQueryPayload,
+  callbacks: ChatStreamCallbacks
+): Promise<ChatStreamResult> {
+  const url = `${API_BASE_URL}/api/research/chat/stream`;
+  const token = await getAccessToken();
+  const headers = new Headers({
+    Accept: 'text/event-stream',
+    'Content-Type': 'application/json',
+  });
+  if (token) headers.set('Authorization', `Bearer ${token}`);
+
+  const controller = new AbortController();
+  let timedOut = false;
+  const timer = setTimeout(() => {
+    timedOut = true;
+    controller.abort();
+  }, CHAT_API_TIMEOUT_MS);
+
+  try {
+    const response = await fetch(url, {
+      method: 'POST',
+      headers,
+      signal: controller.signal,
+      body: JSON.stringify({
+        message: payload.message,
+        domain: payload.domain || 'computer_science_ai',
+        document_id: payload.document_id ?? null,
+        project_id: payload.project_id ?? null,
+        workspace_id: payload.workspace_id ?? null,
+        workspace_title: payload.workspace_title ?? null,
+        session_id: payload.session_id ?? null,
+        is_retry: Boolean(payload.is_retry),
+        history: payload.history ?? [],
+      }),
+    });
+
+    if (!response.ok) {
+      const message = await parseErrorMessage(response, 'Chat stream request failed');
+      if (response.status === 401 && typeof window !== 'undefined') {
+        const currentPath = window.location.pathname;
+        if (currentPath !== '/login' && currentPath !== '/register') {
+          window.location.href = `/login?redirectTo=${encodeURIComponent(currentPath)}`;
+        }
+      }
+      throw new ApiError(message, response.status, url);
+    }
+
+    if (!response.headers.get('content-type')?.includes('text/event-stream')) {
+      throw new ApiError('Chat stream endpoint did not return an event stream.', response.status, url);
+    }
+    if (!response.body) {
+      throw new ApiError('Chat stream response did not include a readable body.', response.status, url);
+    }
+
+    const reader = response.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = '';
+    let result: ChatStreamResult | null = null;
+    const dispatchEvent = (block: string) => {
+      let eventName = 'message';
+      const dataLines: string[] = [];
+      for (const line of block.split(/\r?\n/)) {
+        if (line.startsWith(':')) continue;
+        if (line.startsWith('event:')) eventName = line.slice(6).trim();
+        if (line.startsWith('data:')) dataLines.push(line.slice(5).trimStart());
+      }
+      if (dataLines.length === 0) return;
+
+      let data: unknown;
+      try {
+        data = JSON.parse(dataLines.join('\n'));
+      } catch {
+        throw new ApiError('Chat stream returned malformed event data.', 0, url);
+      }
+      if (!isRecord(data)) {
+        throw new ApiError('Chat stream returned an invalid event payload.', 0, url);
+      }
+
+      if (eventName === 'status' && typeof data.message === 'string') {
+        callbacks.onStatus(data.message);
+      } else if (eventName === 'token' && typeof data.text === 'string') {
+        callbacks.onToken(data.text);
+      } else if (eventName === 'error') {
+        throw new ApiError(
+          typeof data.message === 'string' ? data.message : 'Chat streaming failed.',
+          typeof data.status === 'number' ? data.status : 0,
+          url
+        );
+      } else if (eventName === 'done') {
+        const normalized = normalizeChatResponse(data);
+        result = {
+          ...normalized,
+          session_id: typeof data.session_id === 'string' ? data.session_id : null,
+          user_message_id:
+            typeof data.user_message_id === 'string' ? data.user_message_id : null,
+          assistant_message_id:
+            typeof data.assistant_message_id === 'string'
+              ? data.assistant_message_id
+              : null,
+        };
+      }
+    };
+
+    try {
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+
+        let boundary = /\r?\n\r?\n/.exec(buffer);
+        while (boundary) {
+          const block = buffer.slice(0, boundary.index);
+          buffer = buffer.slice(boundary.index + boundary[0].length);
+          dispatchEvent(block);
+          boundary = /\r?\n\r?\n/.exec(buffer);
+        }
+      }
+      buffer += decoder.decode();
+      if (buffer.trim()) dispatchEvent(buffer);
+    } finally {
+      reader.releaseLock();
+    }
+
+    if (!result) {
+      throw new ApiError('Chat stream ended before the final response event.', 0, url);
+    }
+    return result;
+  } catch (error) {
+    if (error instanceof ApiError) throw error;
+    if (timedOut) {
+      throw new ApiError(
+        `Request timed out after ${Math.round(CHAT_API_TIMEOUT_MS / 1000)}s while waiting for ResearchMind backend. Please retry.`,
+        408,
+        url
+      );
+    }
+    const detail = error instanceof Error ? error.message : 'Network request failed';
+    throw new ApiError(`Unable to read ResearchMind chat stream: ${detail}`, 0, url);
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 export async function searchResearchPapers(

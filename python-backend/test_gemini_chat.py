@@ -13,7 +13,6 @@ from httpx import AsyncClient, ASGITransport
 import main as backend_main
 from routers import research as research_router
 from services.chat_researcher import ChatResearcherService, DocumentNotFoundError
-from services.doc_store import DocumentStore
 from services.gemini_researcher import (
     ACADEMIC_SYSTEM_INSTRUCTION,
     DEFAULT_GEMINI_MODEL,
@@ -243,7 +242,6 @@ async def test_general_vs_research_retrieval_and_empty_results():
 
 
 async def test_pdf_grounding_selected_doc_and_prompt_injection():
-    store = DocumentStore()
     injected_doc = {
         "id": "doc-test-injection",
         "filename": "clinical_study.pdf",
@@ -270,7 +268,30 @@ async def test_pdf_grounding_selected_doc_and_prompt_injection():
             },
         ],
     }
-    store.documents[injected_doc["id"]] = injected_doc
+    class FakeDocumentRepository:
+        def get_relevant_context(self, user, doc_id, query, top_k, max_total_chars):
+            if doc_id != injected_doc["id"]:
+                from fastapi import HTTPException
+
+                raise HTTPException(status_code=404, detail="Document not found.")
+            citations = [
+                {
+                    "id": f"pdf-cite-{chunk['chunk_index']}",
+                    "source_title": f"{injected_doc['title']} (Page {chunk['page_number']})",
+                    "page_number": chunk["page_number"],
+                    "section_name": chunk["section_name"],
+                    "exact_quote": chunk["content"][:220],
+                    "verification_status": "verified_chunk",
+                }
+                for chunk in injected_doc["chunks"]
+            ]
+            return {
+                "document": injected_doc,
+                "document_title": injected_doc["title"],
+                "chunks": injected_doc["chunks"],
+                "citations": citations,
+                "pages_referenced": [4, 9],
+            }
 
     fake_client = FakeGenAIClient(
         lambda **kw: FakeGenerateResponse(
@@ -279,13 +300,24 @@ async def test_pdf_grounding_selected_doc_and_prompt_injection():
     )
     ai_svc = GeminiResearcherService(api_key="AIzaTest", client=fake_client)
     agg = FakeAggregator(papers=_sample_papers())
-    chat = ChatResearcherService(aggregator=agg, ai_service=ai_svc, doc_store=store)
+    chat = ChatResearcherService(
+        aggregator=agg,
+        ai_service=ai_svc,
+        supabase_repo=FakeDocumentRepository(),
+    )
+    from services.auth import AuthenticatedUser
+
+    user = AuthenticatedUser(
+        id="00000000-0000-0000-0000-000000000011",
+        email="pdf-test@example.com",
+    )
 
     # 1. Selected PDF grounds response with page numbers & prompt-injection sanitization
     res_pdf = await chat.handle_chat_message(
         message="What Cmax was reported on page 4?",
         domain="medical_healthcare",
         document_id="doc-test-injection",
+        current_user=user,
     )
     assert res_pdf.retrieval_mode == "pdf_document"
     assert res_pdf.has_medical_content is True
@@ -309,6 +341,7 @@ async def test_pdf_grounding_selected_doc_and_prompt_injection():
             message="Summarize this",
             domain="computer_science_ai",
             document_id="doc-does-not-exist",
+            current_user=user,
         )
     except DocumentNotFoundError:
         missing_raised = True

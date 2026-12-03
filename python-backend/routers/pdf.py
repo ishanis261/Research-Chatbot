@@ -12,6 +12,8 @@ from typing import Any, Dict, List, Optional
 from fastapi import APIRouter, Body, Depends, File, Form, HTTPException, Path, UploadFile
 
 from services.auth import AuthenticatedUser, get_current_user
+from services.chat_researcher import ChatResearcherService, DocumentNotFoundError
+from services.gemini_researcher import GeminiServiceError
 from services.pdf_parser import AcademicPDFParser, PDFSecurityError
 from services.rate_limiter import rate_limit_dependency
 from services.security import (
@@ -25,6 +27,7 @@ logger = logging.getLogger("researchmind.pdf")
 
 router = APIRouter(prefix="/pdf", tags=["PDF Analysis & Document Store"])
 parser = AcademicPDFParser()
+document_chat_researcher = ChatResearcherService()
 
 DEFAULT_MAX_PDF_UPLOAD_MB = 20
 DEFAULT_PDF_PARSE_TIMEOUT_SECONDS = 30.0
@@ -212,7 +215,25 @@ async def ask_document_question(
     if not question:
         raise HTTPException(status_code=400, detail="Question cannot be empty.")
 
-    return await asyncio.to_thread(supabase_store.answer_document_question, user, doc_id, question)
+    try:
+        response = await document_chat_researcher.handle_chat_message(
+            message=question,
+            document_id=doc_id,
+            current_user=user,
+        )
+    except DocumentNotFoundError as exc:
+        raise HTTPException(status_code=404, detail="Selected document was not found.") from exc
+    except GeminiServiceError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
+
+    return {
+        "answer": response.reply,
+        "citations": [citation.model_dump() for citation in response.citations],
+        "followups": response.followups,
+        "document_title": response.filters_detected.get("document_title"),
+        "document_id": doc_id,
+        "pages_referenced": response.filters_detected.get("pages_referenced", []),
+    }
 
 
 @router.delete("/documents/{doc_id}")

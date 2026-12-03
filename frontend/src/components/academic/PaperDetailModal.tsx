@@ -5,7 +5,8 @@ import { Paper, ResearchDomain } from '@/lib/types';
 import { DomainBadge } from './DomainBadge';
 import { Modal } from '@/components/ui/Modal';
 import { Button } from '@/components/ui/Button';
-import { formatNumber, generateBibTeX } from '@/lib/utils';
+import { formatNumber } from '@/lib/utils';
+import { CitationExportControls } from './CitationExportControls';
 import {
   buildSafeArxivUrl,
   buildSafeDoiUrl,
@@ -20,8 +21,6 @@ import {
   AlertTriangle,
   Bookmark,
   BookmarkCheck,
-  Copy,
-  Check,
   User,
   Building2,
   Globe,
@@ -38,7 +37,6 @@ export const PaperDetailModal: React.FC<PaperDetailModalProps> = ({
   onClose,
   onToggleSave,
 }) => {
-  const [copiedBib, setCopiedBib] = useState(false);
   const [isSaved, setIsSaved] = useState(paper?.is_saved ?? false);
 
   useEffect(() => {
@@ -46,13 +44,6 @@ export const PaperDetailModal: React.FC<PaperDetailModalProps> = ({
   }, [paper?.id, paper?.is_saved]);
 
   if (!paper) return null;
-
-  const handleCopyBib = () => {
-    const bib = generateBibTeX(paper);
-    navigator.clipboard.writeText(bib);
-    setCopiedBib(true);
-    setTimeout(() => setCopiedBib(false), 2000);
-  };
 
   const handleSave = () => {
     setIsSaved(!isSaved);
@@ -225,33 +216,8 @@ export const PaperDetailModal: React.FC<PaperDetailModalProps> = ({
           </div>
         </div>
 
-        {/* BibTeX Box */}
-        <div className="p-4 rounded-xl bg-surface-subtle border border-border text-xs font-mono space-y-2">
-          <div className="flex items-center justify-between border-b border-border pb-2">
-            <span className="text-[11px] font-sans font-semibold text-ink-secondary uppercase tracking-wider">
-              BibTeX Academic Citation
-            </span>
-            <button
-              type="button"
-              onClick={handleCopyBib}
-              className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-surface hover:bg-surface-muted border border-border text-ink-primary text-[11px] font-sans font-medium transition-colors"
-            >
-              {copiedBib ? (
-                <>
-                  <Check className="w-3.5 h-3.5 text-status-success" />
-                  <span className="text-status-success">Copied</span>
-                </>
-              ) : (
-                <>
-                  <Copy className="w-3.5 h-3.5 text-ink-secondary" />
-                  <span>Copy BibTeX</span>
-                </>
-              )}
-            </button>
-          </div>
-          <pre className="overflow-x-auto whitespace-pre-wrap text-[11px] text-ink-primary">
-            {generateBibTeX(paper)}
-          </pre>
+        <div className="flex justify-end">
+          <CitationExportControls paper={paper} />
         </div>
       </div>
 
