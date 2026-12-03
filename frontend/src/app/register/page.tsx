@@ -9,7 +9,6 @@ import {
   Mail,
   Lock,
   AlertCircle,
-  CheckCircle2,
   UserPlus,
   Sparkles,
   ArrowRight,
@@ -23,6 +22,7 @@ import { Button } from '@/components/ui/Button';
 import { Badge } from '@/components/ui/Badge';
 
 const USERNAME_RE = /^[a-zA-Z0-9_]{3,30}$/;
+const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
 export default function RegisterPage() {
   const router = useRouter();
@@ -38,12 +38,10 @@ export default function RegisterPage() {
 
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
-  const [confirmationMessage, setConfirmationMessage] = useState<string | null>(null);
 
   const handleRegister = async (e: React.FormEvent) => {
     e.preventDefault();
     setErrorMessage(null);
-    setConfirmationMessage(null);
 
     const cleanName = fullName.trim();
     const cleanUsername = username.trim().toLowerCase();
@@ -59,7 +57,7 @@ export default function RegisterPage() {
       );
       return;
     }
-    if (!cleanEmail || !cleanEmail.includes('@')) {
+    if (!EMAIL_RE.test(cleanEmail)) {
       setErrorMessage('Please enter a valid email address.');
       return;
     }
@@ -105,7 +103,7 @@ export default function RegisterPage() {
       }
 
       if (data.session) {
-        router.push('/dashboard');
+        router.replace('/dashboard');
         router.refresh();
         return;
       }
@@ -115,15 +113,8 @@ export default function RegisterPage() {
         return;
       }
 
-      if (data.user.email_confirmed_at) {
-        setErrorMessage(
-          'Your email is already confirmed, but Supabase did not start a session. Please sign in.'
-        );
-        return;
-      }
-
-      setConfirmationMessage(
-        'Account created! Please check your email inbox (and spam folder) for the confirmation link. You can sign in after confirming your email.'
+      setErrorMessage(
+        'Account created, but Supabase did not establish an immediate session. Ensure "Confirm email" is disabled under Authentication -> Providers -> Email in your Supabase project, then sign in.'
       );
     } catch (error) {
       setErrorMessage(
@@ -172,18 +163,6 @@ export default function RegisterPage() {
             >
               <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
               <span>{errorMessage}</span>
-            </div>
-          )}
-
-          {confirmationMessage && (
-            <div className="p-3 rounded-lg border border-status-successBorder bg-status-successBg text-xs text-status-success flex items-start gap-2">
-              <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5" />
-              <div className="space-y-1">
-                <p>{confirmationMessage}</p>
-                <Link href="/login" className="underline font-semibold">
-                  Go to Sign In
-                </Link>
-              </div>
             </div>
           )}
 

@@ -10,6 +10,8 @@ import { Card } from '@/components/ui/Card';
 import { Button } from '@/components/ui/Button';
 import { Badge } from '@/components/ui/Badge';
 
+const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+
 function LoginFormContent() {
   const router = useRouter();
   const searchParams = useSearchParams();
@@ -26,7 +28,7 @@ function LoginFormContent() {
     setErrorMessage(null);
 
     const cleanEmail = email.trim();
-    if (!cleanEmail || !cleanEmail.includes('@')) {
+    if (!EMAIL_RE.test(cleanEmail)) {
       setErrorMessage('Please enter a valid academic or personal email address.');
       return;
     }
@@ -58,7 +60,7 @@ function LoginFormContent() {
       const safeTarget = redirectTo.startsWith('/') && !redirectTo.startsWith('//')
         ? redirectTo
         : '/dashboard';
-      router.push(safeTarget);
+      router.replace(safeTarget);
       router.refresh();
     } catch (error) {
       setErrorMessage(
