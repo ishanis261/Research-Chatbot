@@ -13,7 +13,6 @@ from httpx import AsyncClient, ASGITransport
 import main as backend_main
 from routers import research as research_router
 from services.chat_researcher import ChatResearcherService, DocumentNotFoundError
-from services.doc_store import DocumentStore
 from services.gemini_researcher import (
     ACADEMIC_SYSTEM_INSTRUCTION,
     DEFAULT_GEMINI_MODEL,
@@ -25,7 +24,7 @@ from services.gemini_researcher import (
     ResearchContext,
     sanitize_untrusted_text,
 )
-from services.models import Author, NormalizedPaper, SearchResponse
+from services.models import Author, ChatRequest, NormalizedPaper, SearchResponse
 
 
 class FakeGenerateResponse:
@@ -242,8 +241,104 @@ async def test_general_vs_research_retrieval_and_empty_results():
     print("[PASS] General vs. research retrieval & empty retrieval handling")
 
 
+async def test_scope_guardrail_and_directly_relevant_literature():
+    irrelevant_paper = NormalizedPaper(
+        id="openalex:W99999",
+        title="A Review of Culinary Recipes for Home Cooking",
+        authors=[Author(name="Example Author")],
+        publication_year=2023,
+        journal="Journal of Cooking",
+        abstract="This paper reviews recipes and household meal preparation.",
+        has_abstract=True,
+        citation_count=1,
+        is_open_access=True,
+        source="OpenAlex",
+        domain="computer_science_ai",
+        is_peer_reviewed=True,
+        verification_status="verified_doi",
+    )
+    papers = _sample_papers() + [irrelevant_paper]
+    client = FakeGenAIClient(
+        lambda **_kw: FakeGenerateResponse(
+            "FlashAttention improves attention-kernel efficiency through IO-aware tiling."
+        )
+    )
+    aggregator = FakeAggregator(papers=papers)
+    service = ChatResearcherService(
+        aggregator=aggregator,
+        ai_service=GeminiResearcherService(api_key="AIzaTest", client=client),
+    )
+
+    capability = await service.handle_chat_message("What can you do?")
+    off_topic = await service.handle_chat_message(
+        "Can you give me a recipe for lasagna?"
+    )
+    gibberish = await service.handle_chat_message("xqzplm qwrtypsdf")
+    assert capability.reply.count(". ") == 1
+    assert "uploaded research PDFs" in capability.reply
+    assert "only handles academic research" in off_topic.reply
+    assert "only handles academic research" in gibberish.reply
+    assert aggregator.search_calls == []
+    assert client.models_impl.calls == []
+
+    response = await service.handle_chat_message(
+        "Can you explain, please find me the best recent papers on "
+        "FlashAttention published from 2022 to 2024?",
+        domain="computer_science_ai",
+    )
+    assert len(aggregator.search_calls) == 1
+    assert aggregator.search_calls[0]["query"].lower() == "flashattention"
+    assert [paper.id for paper in response.papers] == ["openalex:W12345"]
+    prompt = client.models_impl.calls[-1]["contents"]
+    assert "Answer the user's exact research question directly" in prompt
+    assert "when they directly address the exact question" in prompt
+    assert "FlashAttention-2: Faster Attention with Better Parallelism" in prompt
+    assert "A Review of Culinary Recipes" not in prompt
+    assert "FlashAttention improves attention-kernel efficiency" in response.reply
+
+
+async def test_out_of_scope_boundary_is_shared_by_chat_and_stream(monkeypatch):
+    from services.auth import AuthenticatedUser
+
+    aggregator = FakeAggregator(papers=_sample_papers())
+    service = ChatResearcherService(
+        aggregator=aggregator,
+        ai_service=GeminiResearcherService(
+            api_key="AIzaTest",
+            client=FakeGenAIClient(
+                lambda **_kw: FakeGenerateResponse("This response should not be used.")
+            ),
+        ),
+    )
+    user = AuthenticatedUser(
+        id="00000000-0000-0000-0000-000000000012",
+        email="scope-test@example.com",
+    )
+    monkeypatch.setattr(research_router, "chat_researcher", service)
+
+    response = await research_router.chat_research_assistant(
+        request=ChatRequest(message="Who is dating this celebrity?"),
+        user=user,
+        _=None,
+    )
+    assert "only handles academic research" in response.reply
+
+    stream_response = await research_router.stream_chat_research_assistant(
+        request=ChatRequest(message="Who is dating this celebrity?"),
+        user=user,
+        _=None,
+    )
+    stream_text = "".join(
+        chunk.decode() if isinstance(chunk, bytes) else chunk
+        for chunk in [part async for part in stream_response.body_iterator]
+    )
+    assert "event: done" in stream_text
+    assert "only handles academic research" in stream_text
+    assert "event: token" not in stream_text
+    assert aggregator.search_calls == []
+
+
 async def test_pdf_grounding_selected_doc_and_prompt_injection():
-    store = DocumentStore()
     injected_doc = {
         "id": "doc-test-injection",
         "filename": "clinical_study.pdf",
@@ -270,7 +365,30 @@ async def test_pdf_grounding_selected_doc_and_prompt_injection():
             },
         ],
     }
-    store.documents[injected_doc["id"]] = injected_doc
+    class FakeDocumentRepository:
+        def get_relevant_context(self, user, doc_id, query, top_k, max_total_chars):
+            if doc_id != injected_doc["id"]:
+                from fastapi import HTTPException
+
+                raise HTTPException(status_code=404, detail="Document not found.")
+            citations = [
+                {
+                    "id": f"pdf-cite-{chunk['chunk_index']}",
+                    "source_title": f"{injected_doc['title']} (Page {chunk['page_number']})",
+                    "page_number": chunk["page_number"],
+                    "section_name": chunk["section_name"],
+                    "exact_quote": chunk["content"][:220],
+                    "verification_status": "verified_chunk",
+                }
+                for chunk in injected_doc["chunks"]
+            ]
+            return {
+                "document": injected_doc,
+                "document_title": injected_doc["title"],
+                "chunks": injected_doc["chunks"],
+                "citations": citations,
+                "pages_referenced": [4, 9],
+            }
 
     fake_client = FakeGenAIClient(
         lambda **kw: FakeGenerateResponse(
@@ -279,13 +397,24 @@ async def test_pdf_grounding_selected_doc_and_prompt_injection():
     )
     ai_svc = GeminiResearcherService(api_key="AIzaTest", client=fake_client)
     agg = FakeAggregator(papers=_sample_papers())
-    chat = ChatResearcherService(aggregator=agg, ai_service=ai_svc, doc_store=store)
+    chat = ChatResearcherService(
+        aggregator=agg,
+        ai_service=ai_svc,
+        supabase_repo=FakeDocumentRepository(),
+    )
+    from services.auth import AuthenticatedUser
+
+    user = AuthenticatedUser(
+        id="00000000-0000-0000-0000-000000000011",
+        email="pdf-test@example.com",
+    )
 
     # 1. Selected PDF grounds response with page numbers & prompt-injection sanitization
     res_pdf = await chat.handle_chat_message(
         message="What Cmax was reported on page 4?",
         domain="medical_healthcare",
         document_id="doc-test-injection",
+        current_user=user,
     )
     assert res_pdf.retrieval_mode == "pdf_document"
     assert res_pdf.has_medical_content is True
@@ -309,6 +438,7 @@ async def test_pdf_grounding_selected_doc_and_prompt_injection():
             message="Summarize this",
             domain="computer_science_ai",
             document_id="doc-does-not-exist",
+            current_user=user,
         )
     except DocumentNotFoundError:
         missing_raised = True
@@ -326,14 +456,37 @@ async def test_pdf_grounding_selected_doc_and_prompt_injection():
 
 
 async def test_fastapi_chat_endpoint_integration():
+    from fastapi import HTTPException
+    from services.auth import AuthenticatedUser, get_current_user
+
     original_service = research_router.chat_researcher
+
+    class _MissingDocSupabaseRepo:
+        def get_relevant_context(self, user, doc_id, query, *args, **kwargs):
+            raise HTTPException(status_code=404, detail=f"Document '{doc_id}' not found.")
+
     try:
+        transport = ASGITransport(app=backend_main.app)
+        async with AsyncClient(transport=transport, base_url="http://test") as client:
+            # 0. Unauthenticated request returns 401
+            r401 = await client.post(
+                "/api/research/chat",
+                json={"message": "Explain backpropagation", "domain": "computer_science_ai"},
+            )
+            assert r401.status_code == 401, r401.text
+
+        backend_main.app.dependency_overrides[get_current_user] = lambda: AuthenticatedUser(
+            id="00000000-0000-0000-0000-000000000010",
+            email="gemini-test@example.com",
+        )
+
         # 1. Missing API key -> HTTP 503 (never returns fake AI text)
         unconfigured_ai = GeminiResearcherService(api_key="")
         research_router.chat_researcher = ChatResearcherService(
-            aggregator=FakeAggregator(), ai_service=unconfigured_ai
+            aggregator=FakeAggregator(),
+            ai_service=unconfigured_ai,
+            supabase_repo=_MissingDocSupabaseRepo(),
         )
-        transport = ASGITransport(app=backend_main.app)
         async with AsyncClient(transport=transport, base_url="http://test") as client:
             r503 = await client.post(
                 "/api/research/chat",
@@ -358,6 +511,7 @@ async def test_fastapi_chat_endpoint_integration():
                 ai_service=GeminiResearcherService(
                     api_key="AIzaTest", model_name="gemini-2.5-flash", client=fake_client
                 ),
+                supabase_repo=_MissingDocSupabaseRepo(),
             )
             r200 = await client.post(
                 "/api/research/chat",
@@ -386,9 +540,95 @@ async def test_fastapi_chat_endpoint_integration():
             )
             assert r404.status_code == 404
     finally:
+        backend_main.app.dependency_overrides.pop(get_current_user, None)
         research_router.chat_researcher = original_service
 
     print("[PASS] FastAPI /api/research/chat endpoint integration (503, 200, 404)")
+
+
+async def test_max_tokens_continuation_and_finish_reason_handling():
+    # 1. Model token limit defaults (legacy vs 2.5+/3.x) and env override
+    old_tok = os.environ.pop("GEMINI_MAX_OUTPUT_TOKENS", None)
+    try:
+        svc_modern = GeminiResearcherService(api_key="AIzaTest", model_name="gemini-3.5-flash")
+        assert svc_modern.max_output_tokens == 16384
+        svc_legacy = GeminiResearcherService(api_key="AIzaTest", model_name="gemini-2.0-flash")
+        assert svc_legacy.max_output_tokens == 8192
+    finally:
+        if old_tok is not None:
+            os.environ["GEMINI_MAX_OUTPUT_TOKENS"] = old_tok
+
+    # 2. MAX_TOKENS triggers safe continuation, deduplicates overlap, and closes cleanly on STOP
+    class FakeRichResponse:
+        def __init__(self, text: str, finish_reason: str):
+            self.text = text
+            self.candidates = [pytypes.SimpleNamespace(finish_reason=finish_reason)]
+
+    turn = {"count": 0}
+
+    def max_then_stop(**kw):
+        turn["count"] += 1
+        if turn["count"] == 1:
+            return FakeRichResponse(
+                "## 1. Definition\nArtificial intelligence builds systems that perform tasks requiring human-like",
+                "MAX_TOKENS",
+            )
+        return FakeRichResponse(
+            "tasks requiring human-like intelligence.\n\n## 2. Conclusion\nAI continues to evolve rapidly.",
+            "STOP",
+        )
+
+    svc_cont = GeminiResearcherService(
+        api_key="AIzaTest",
+        model_name="gemini-3.5-flash",
+        client=FakeGenAIClient(max_then_stop),
+    )
+    res_cont = await svc_cont.generate_research_response(
+        ResearchContext(question="Explain AI in detail.")
+    )
+    assert res_cont.is_complete is True
+    assert res_cont.finish_reason == "STOP"
+    assert res_cont.continuation_count == 1
+    assert "human-like intelligence." in res_cont.reply
+    assert res_cont.reply.count("human-like") == 1, f"Overlap was not deduplicated: {res_cont.reply}"
+    assert "## 2. Conclusion" in res_cont.reply
+
+    # 3. Partial response is preserved (not discarded) if continuation attempt fails
+    fail_turn = {"count": 0}
+
+    def max_then_fail(**kw):
+        fail_turn["count"] += 1
+        if fail_turn["count"] == 1:
+            return FakeRichResponse("```python\ndef train():\n    return 1", "MAX_TOKENS")
+        raise RuntimeError("Transient network drop")
+
+    svc_partial = GeminiResearcherService(
+        api_key="AIzaTest",
+        model_name="gemini-3.5-flash",
+        client=FakeGenAIClient(max_then_fail),
+    )
+    res_partial = await svc_partial.generate_research_response(
+        ResearchContext(question="Write Python training code")
+    )
+    assert res_partial.is_complete is False
+    assert res_partial.finish_reason == "MAX_TOKENS"
+    assert "def train():" in res_partial.reply
+    assert res_partial.reply.count("```") % 2 == 0, "Unclosed code fence should be closed safely"
+    assert "may be incomplete" in res_partial.reply
+
+    # 4. SAFETY with empty text raises GeminiUpstreamError
+    svc_safety = GeminiResearcherService(
+        api_key="AIzaTest",
+        client=FakeGenAIClient(lambda **kw: FakeRichResponse("", "SAFETY")),
+    )
+    safety_raised = False
+    try:
+        await svc_safety.generate_research_response(ResearchContext(question="Blocked"))
+    except GeminiUpstreamError as exc:
+        safety_raised = "safety" in str(exc).lower()
+    assert safety_raised
+
+    print("[PASS] MAX_TOKENS continuation, overlap deduplication, partial preservation & finish_reason handling")
 
 
 async def run_all():
@@ -398,6 +638,7 @@ async def run_all():
     await test_general_vs_research_retrieval_and_empty_results()
     await test_pdf_grounding_selected_doc_and_prompt_injection()
     await test_fastapi_chat_endpoint_integration()
+    await test_max_tokens_continuation_and_finish_reason_handling()
     print("\nALL PHASE 3 GEMINI INTEGRATION TESTS PASSED!")
 
 

@@ -7,7 +7,6 @@ retrieving verified PMIDs, DOIs, authors, journals, and abstracts.
 from typing import List, Dict, Any, Optional
 import httpx
 import os
-import xml.etree.ElementTree as ET
 from services.models import NormalizedPaper, Author
 
 NCBI_BASE_URL = "https://eutils.ncbi.nlm.nih.gov/entrez/eutils"

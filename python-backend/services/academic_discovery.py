@@ -4,10 +4,16 @@ Connects to OpenAlex, arXiv, PubMed (NCBI), and Crossref to ensure
 real, peer-reviewed, and verifiable literature without hallucinations.
 """
 
+import logging
 from typing import List, Dict, Any, Optional
 import httpx
-import xml.etree.ElementTree as ET
+import defusedxml.ElementTree as ET
+from defusedxml import DefusedXmlException
 import urllib.parse
+
+from services.security import log_sanitized_error
+
+logger = logging.getLogger("researchmind.academic_discovery")
 
 OPENALEX_BASE_URL = "https://api.openalex.org"
 CROSSREF_BASE_URL = "https://api.crossref.org"
@@ -109,62 +115,68 @@ class AcademicDiscoveryService:
         return " ".join([word for _, word in token_positions])
 
     async def search_arxiv(self, query: str, max_results: int = 10) -> List[Dict[str, Any]]:
-        """Queries arXiv API for STEM, Computer Science, and Physics preprints."""
+        """Queries arXiv API over HTTPS and parses the Atom feed using hardened XML parsing."""
         encoded_query = urllib.parse.quote(query)
-        url = f"{ARXIV_API_URL}?search_query=all:{encoded_query}&start=0&max_results={max_results}&sortBy=relevance"
+        safe_limit = min(max(1, max_results), 50)
+        url = f"{ARXIV_API_URL}?search_query=all:{encoded_query}&start=0&max_results={safe_limit}&sortBy=relevance"
 
-        async with httpx.AsyncClient(timeout=15.0, follow_redirects=True) as client:
-            resp = await client.get(url)
-            if resp.status_code != 200:
-                return []
+        try:
+            async with httpx.AsyncClient(headers=self.headers, timeout=15.0, follow_redirects=True) as client:
+                resp = await client.get(url)
+                if resp.status_code != 200:
+                    return []
 
-            root = ET.fromstring(resp.content)
-            namespace = {"atom": "http://www.w3.org/2005/Atom", "arxiv": "http://arxiv.org/schemas/atom"}
+                root = ET.fromstring(resp.content)
+        except (httpx.TimeoutException, httpx.RequestError, ET.ParseError, DefusedXmlException, ValueError) as exc:
+            log_sanitized_error(logger, "arXiv discovery request/parse failed", exc)
+            return []
 
-            results = []
-            for entry in root.findall("atom:entry", namespace):
-                title_elem = entry.find("atom:title", namespace)
-                summary_elem = entry.find("atom:summary", namespace)
-                published_elem = entry.find("atom:published", namespace)
-                id_elem = entry.find("atom:id", namespace)
-                doi_elem = entry.find("arxiv:doi", namespace)
+        namespace = {"atom": "http://www.w3.org/2005/Atom", "arxiv": "http://arxiv.org/schemas/atom"}
 
-                arxiv_url = id_elem.text.strip() if id_elem is not None else ""
-                arxiv_id = arxiv_url.split("/abs/")[-1] if "/abs/" in arxiv_url else arxiv_url
+        results = []
+        for entry in root.findall("atom:entry", namespace):
+            title_elem = entry.find("atom:title", namespace)
+            summary_elem = entry.find("atom:summary", namespace)
+            published_elem = entry.find("atom:published", namespace)
+            id_elem = entry.find("atom:id", namespace)
+            doi_elem = entry.find("arxiv:doi", namespace)
 
-                authors = []
-                for author in entry.findall("atom:author", namespace):
-                    name_elem = author.find("atom:name", namespace)
-                    if name_elem is not None:
-                        authors.append({"name": name_elem.text.strip()})
+            arxiv_url = id_elem.text.strip() if id_elem is not None and id_elem.text else ""
+            arxiv_id = arxiv_url.split("/abs/")[-1] if "/abs/" in arxiv_url else arxiv_url
 
-                pub_year = None
-                if published_elem is not None and len(published_elem.text) >= 4:
-                    try:
-                        pub_year = int(published_elem.text[:4])
-                    except ValueError:
-                        pub_year = None
+            authors = []
+            for author in entry.findall("atom:author", namespace):
+                name_elem = author.find("atom:name", namespace)
+                if name_elem is not None and name_elem.text:
+                    authors.append({"name": name_elem.text.strip()})
 
-                # PDF link
-                pdf_url = f"https://arxiv.org/pdf/{arxiv_id}.pdf" if arxiv_id else None
+            pub_year = None
+            if published_elem is not None and published_elem.text and len(published_elem.text) >= 4:
+                try:
+                    pub_year = int(published_elem.text[:4])
+                except ValueError:
+                    pub_year = None
 
-                results.append({
-                    "id": f"arxiv:{arxiv_id}",
-                    "title": title_elem.text.strip().replace("\n", " ") if title_elem is not None else "Untitled",
-                    "authors": authors,
-                    "publication_year": pub_year,
-                    "journal": "arXiv Preprint",
-                    "doi": doi_elem.text.strip() if doi_elem is not None else None,
-                    "arxiv_id": arxiv_id,
-                    "abstract": summary_elem.text.strip().replace("\n", " ") if summary_elem is not None else "",
-                    "citation_count": 0,
-                    "is_open_access": True,
-                    "open_access_pdf": pdf_url,
-                    "source": "arXiv",
-                    "verification_status": "verified_arxiv"
-                })
+            # PDF link over HTTPS
+            pdf_url = f"https://arxiv.org/pdf/{arxiv_id}.pdf" if arxiv_id else None
 
-            return results
+            results.append({
+                "id": f"arxiv:{arxiv_id}",
+                "title": title_elem.text.strip().replace("\n", " ") if title_elem is not None and title_elem.text else "Untitled",
+                "authors": authors,
+                "publication_year": pub_year,
+                "journal": "arXiv Preprint",
+                "doi": doi_elem.text.strip() if doi_elem is not None and doi_elem.text else None,
+                "arxiv_id": arxiv_id,
+                "abstract": summary_elem.text.strip().replace("\n", " ") if summary_elem is not None and summary_elem.text else "",
+                "citation_count": 0,
+                "is_open_access": True,
+                "open_access_pdf": pdf_url,
+                "source": "arXiv",
+                "verification_status": "verified_arxiv"
+            })
+
+        return results
 
     async def verify_doi(self, doi: str) -> Dict[str, Any]:
         """
@@ -173,39 +185,56 @@ class AcademicDiscoveryService:
         Returns verified title, authors, year, and journal, or flags as invalid.
         """
         clean_doi = doi.strip()
-        if clean_doi.startswith("https://doi.org/"):
-            clean_doi = clean_doi.replace("https://doi.org/", "")
-        elif clean_doi.startswith("http://doi.org/"):
-            clean_doi = clean_doi.replace("http://doi.org/", "")
+        if clean_doi.lower().startswith("https://doi.org/"):
+            clean_doi = clean_doi[len("https://doi.org/"):]
+        elif clean_doi.lower().startswith("http://doi.org/"):
+            clean_doi = clean_doi[len("http://doi.org/"):]
+        clean_doi = clean_doi.strip()
+
+        if not clean_doi or "/" not in clean_doi:
+            return {
+                "is_valid": False,
+                "doi": clean_doi,
+                "error": "Invalid DOI format.",
+                "status": "unverified",
+            }
 
         url = f"{CROSSREF_BASE_URL}/works/{urllib.parse.quote(clean_doi)}"
 
-        async with httpx.AsyncClient(headers=self.headers, timeout=10.0) as client:
-            resp = await client.get(url)
-            if resp.status_code == 200:
-                data = resp.json().get("message", {})
-                published_parts = data.get("published-print", {}).get("date-parts") or data.get("published-online", {}).get("date-parts")
-                year = published_parts[0][0] if published_parts and len(published_parts[0]) > 0 else None
+        try:
+            async with httpx.AsyncClient(headers=self.headers, timeout=10.0) as client:
+                resp = await client.get(url)
+                if resp.status_code == 200:
+                    data = resp.json().get("message", {})
+                    published_parts = data.get("published-print", {}).get("date-parts") or data.get("published-online", {}).get("date-parts")
+                    year = published_parts[0][0] if published_parts and len(published_parts[0]) > 0 else None
 
-                authors = [
-                    {"name": f"{a.get('given', '')} {a.get('family', '')}".strip()}
-                    for a in data.get("author", [])
-                ]
+                    authors = [
+                        {"name": f"{a.get('given', '')} {a.get('family', '')}".strip()}
+                        for a in data.get("author", [])
+                    ]
 
-                return {
-                    "is_valid": True,
-                    "doi": clean_doi,
-                    "title": data.get("title", [""])[0] if data.get("title") else "Untitled",
-                    "authors": authors,
-                    "publication_year": year,
-                    "journal": data.get("container-title", [""])[0] if data.get("container-title") else None,
-                    "is_referenced_by_count": data.get("is-referenced-by-count", 0),
-                    "status": "verified_doi"
-                }
-            else:
+                    return {
+                        "is_valid": True,
+                        "doi": clean_doi,
+                        "title": data.get("title", [""])[0] if data.get("title") else "Untitled",
+                        "authors": authors,
+                        "publication_year": year,
+                        "journal": data.get("container-title", [""])[0] if data.get("container-title") else None,
+                        "is_referenced_by_count": data.get("is-referenced-by-count", 0),
+                        "status": "verified_doi"
+                    }
                 return {
                     "is_valid": False,
                     "doi": clean_doi,
                     "error": "DOI not found in Crossref registry.",
                     "status": "unverified"
                 }
+        except (httpx.TimeoutException, httpx.RequestError, ValueError) as exc:
+            log_sanitized_error(logger, "Crossref DOI lookup failed", exc)
+            return {
+                "is_valid": False,
+                "doi": clean_doi,
+                "error": "Unable to reach Crossref verification service.",
+                "status": "unverified",
+            }

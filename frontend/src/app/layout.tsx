@@ -2,6 +2,7 @@ import type { Metadata } from "next";
 import "./globals.css";
 import { TopNavbar } from "@/components/layout/TopNavbar";
 import { FloatingChatWidget } from "@/components/chat/FloatingChatWidget";
+import { AuthProfileProvider } from '@/components/auth/AuthProfileProvider';
 
 export const metadata: Metadata = {
   title: "ResearchMind AI — Academic Intelligence & Discovery Platform",
@@ -17,11 +18,13 @@ export default function RootLayout({
   return (
     <html lang="en">
       <body className="min-h-screen bg-canvas text-ink-primary flex flex-col antialiased">
-        <TopNavbar />
-        <main className="flex-1 w-full">
-          {children}
-        </main>
-        <FloatingChatWidget />
+        <AuthProfileProvider>
+          <TopNavbar />
+          <main className="flex-1 w-full">
+            {children}
+          </main>
+          <FloatingChatWidget />
+        </AuthProfileProvider>
       </body>
     </html>
   );

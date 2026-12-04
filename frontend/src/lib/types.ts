@@ -80,6 +80,9 @@ export interface ChatMessage {
   followups?: string[];
   retrieval_mode?: string | null;
   model_used?: string | null;
+  finish_reason?: string | null;
+  is_complete?: boolean;
+  continuation_count?: number;
   document_id?: string | null;
   document_title?: string | null;
   workspace_id?: string | null;
@@ -112,14 +115,26 @@ export interface ProjectWorkspace {
   tags: string[];
 }
 
+export interface UserPreferences {
+  privateByDefault: boolean;
+  enforceDoiChecks: boolean;
+}
+
 export interface UserProfile {
   id: string;
   full_name: string;
+  username?: string;
   email: string;
   institution: string;
   primary_domain: ResearchDomain;
   role: string;
-  avatar_url?: string;
+  academic_role?: string;
+  avatar_url?: string | null;
+  research_interests?: string[];
+  biography?: string;
+  preferences?: UserPreferences;
+  private_by_default?: boolean;
+  enforce_doi_checks?: boolean;
 }
 
 export interface DocumentSection {

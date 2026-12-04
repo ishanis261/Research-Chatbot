@@ -12,7 +12,13 @@ import {
   Calendar,
 } from 'lucide-react';
 import { Paper, ResearchDomain } from '@/lib/types';
-import { API_BASE_URL, searchResearchPapers } from '@/lib/api';
+import {
+  API_BASE_URL,
+  listLibraryPapersApi,
+  removeLibraryPaperApi,
+  savePaperToLibraryApi,
+  searchResearchPapers,
+} from '@/lib/api';
 import { PaperCard } from '@/components/academic/PaperCard';
 import { PaperDetailModal } from '@/components/academic/PaperDetailModal';
 import { DOMAIN_LIST, RESEARCH_DOMAINS } from '@/lib/domains';
@@ -53,6 +59,57 @@ function DiscoverContent() {
   const [sourcesContacted, setSourcesContacted] = useState<string[]>([]);
   const [sourceErrors, setSourceErrors] = useState<Record<string, string>>({});
   const [selectedPaperForModal, setSelectedPaperForModal] = useState<Paper | null>(null);
+  const [savedLibraryPapers, setSavedLibraryPapers] = useState<Paper[]>([]);
+
+  const loadSavedPapers = useCallback(async () => {
+    try {
+      const lib = await listLibraryPapersApi();
+      setSavedLibraryPapers(lib);
+    } catch {
+      // Ignore if unauthenticated or backend unavailable
+    }
+  }, []);
+
+  useEffect(() => {
+    loadSavedPapers();
+  }, [loadSavedPapers]);
+
+  const findSavedMatch = useCallback(
+    (paper: Paper): Paper | undefined =>
+      savedLibraryPapers.find(
+        (sp) =>
+          sp.id === paper.id ||
+          (paper.doi && sp.doi && sp.doi.toLowerCase() === paper.doi.toLowerCase()) ||
+          sp.title.toLowerCase() === paper.title.toLowerCase()
+      ),
+    [savedLibraryPapers]
+  );
+
+  const handleToggleSavePaper = async (paper: Paper) => {
+    const existing = findSavedMatch(paper);
+    if (existing) {
+      try {
+        await removeLibraryPaperApi(existing.id);
+        setSavedLibraryPapers((prev) => prev.filter((p) => p.id !== existing.id));
+      } catch (err) {
+        setErrorMessage(
+          err instanceof Error ? err.message : 'Unable to remove paper from library.'
+        );
+      }
+    } else {
+      try {
+        const saved = await savePaperToLibraryApi({
+          ...paper,
+          domain: paper.domain || (selectedDomain !== 'all' ? selectedDomain : 'computer_science_ai'),
+        });
+        setSavedLibraryPapers((prev) => [saved, ...prev.filter((p) => p.id !== saved.id)]);
+      } catch (err) {
+        setErrorMessage(
+          err instanceof Error ? err.message : 'Unable to save paper to library.'
+        );
+      }
+    }
+  };
 
   const executeSearch = useCallback(
     async (queryText: string, domainOverride?: string) => {
@@ -397,13 +454,18 @@ function DiscoverContent() {
       {/* Results Feed */}
       {!isLoading && papers.length > 0 && (
         <div className="grid grid-cols-1 gap-3.5">
-          {papers.map((paper) => (
-            <PaperCard
-              key={paper.id}
-              paper={paper}
-              onSelectPaper={(p) => setSelectedPaperForModal(p)}
-            />
-          ))}
+          {papers.map((paper) => {
+            const matched = findSavedMatch(paper);
+            const enriched = { ...paper, is_saved: Boolean(matched) };
+            return (
+              <PaperCard
+                key={paper.id}
+                paper={enriched}
+                onToggleSave={() => handleToggleSavePaper(paper)}
+                onSelectPaper={(p) => setSelectedPaperForModal(p)}
+              />
+            );
+          })}
         </div>
       )}
 
@@ -467,7 +529,11 @@ function DiscoverContent() {
       {/* Paper Detail Modal */}
       {selectedPaperForModal && (
         <PaperDetailModal
-          paper={selectedPaperForModal}
+          paper={{
+            ...selectedPaperForModal,
+            is_saved: Boolean(findSavedMatch(selectedPaperForModal)),
+          }}
+          onToggleSave={() => handleToggleSavePaper(selectedPaperForModal)}
           onClose={() => setSelectedPaperForModal(null)}
         />
       )}

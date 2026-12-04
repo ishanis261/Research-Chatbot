@@ -2,7 +2,7 @@
 
 import React, { useState } from 'react';
 import { Check, Copy, ExternalLink } from 'lucide-react';
-import { sanitizeExternalUrl } from '@/lib/utils';
+import { sanitizeExternalUrl } from '@/lib/url-safety';
 
 interface MarkdownRendererProps {
   content: string;
@@ -10,7 +10,7 @@ interface MarkdownRendererProps {
 }
 
 function getSafeHref(url: string): string | null {
-  return sanitizeExternalUrl(url, { allowRelative: true });
+  return sanitizeExternalUrl(url, { allowRelative: true, allowHttp: true });
 }
 
 function renderInline(text: string, invert = false): React.ReactNode[] {
@@ -241,8 +241,8 @@ export const MarkdownRenderer: React.FC<MarkdownRendererProps> = ({
       continue;
     }
 
-    // 4. Headings
-    const headingMatch = trimmed.match(/^(#{1,4})\s+(.*)$/);
+    // 4. Headings (h1-h6)
+    const headingMatch = trimmed.match(/^(#{1,6})\s+(.*)$/);
     if (headingMatch) {
       const level = headingMatch[1].length;
       const text = headingMatch[2];
@@ -292,19 +292,27 @@ export const MarkdownRenderer: React.FC<MarkdownRendererProps> = ({
       continue;
     }
 
-    // 7. Bullet List
+    // 7. Bullet List (preserves nested indentation)
     if (/^[-*+]\s+/.test(trimmed)) {
-      const items: string[] = [];
+      const items: { indent: number; text: string }[] = [];
       while (i < lines.length && /^[-*+]\s+/.test(lines[i].trim())) {
-        items.push(lines[i].trim().replace(/^[-*+]\s+/, ''));
+        const leadingSpaces = lines[i].length - lines[i].trimStart().length;
+        items.push({
+          indent: Math.min(2, Math.floor(leadingSpaces / 2)),
+          text: lines[i].trim().replace(/^[-*+]\s+/, ''),
+        });
         i++;
       }
       blocks.push(
         <ul key={`ul-${i}`} className="space-y-1 pl-1">
           {items.map((item, idx) => (
-            <li key={idx} className="flex items-start gap-2">
+            <li
+              key={idx}
+              style={item.indent > 0 ? { marginLeft: `${item.indent * 0.85}rem` } : undefined}
+              className="flex items-start gap-2"
+            >
               <span className="mt-1.5 w-1.5 h-1.5 rounded-full bg-current opacity-60 shrink-0" />
-              <span className="flex-1">{renderInline(item, invert)}</span>
+              <span className="flex-1 min-w-0">{renderInline(item.text, invert)}</span>
             </li>
           ))}
         </ul>
@@ -312,23 +320,32 @@ export const MarkdownRenderer: React.FC<MarkdownRendererProps> = ({
       continue;
     }
 
-    // 8. Numbered List
+    // 8. Numbered List (preserves nested indentation)
     if (/^\d+\.\s+/.test(trimmed)) {
-      const items: { num: string; text: string }[] = [];
+      const items: { indent: number; num: string; text: string }[] = [];
       while (i < lines.length) {
         const m = lines[i].trim().match(/^(\d+)\.\s+(.*)$/);
         if (!m) break;
-        items.push({ num: m[1], text: m[2] });
+        const leadingSpaces = lines[i].length - lines[i].trimStart().length;
+        items.push({
+          indent: Math.min(2, Math.floor(leadingSpaces / 2)),
+          num: m[1],
+          text: m[2],
+        });
         i++;
       }
       blocks.push(
         <ol key={`ol-${i}`} className="space-y-1 pl-1">
           {items.map((item, idx) => (
-            <li key={idx} className="flex items-start gap-2">
+            <li
+              key={idx}
+              style={item.indent > 0 ? { marginLeft: `${item.indent * 0.85}rem` } : undefined}
+              className="flex items-start gap-2"
+            >
               <span className="font-mono text-[11px] font-semibold opacity-75 shrink-0 min-w-[1.1rem]">
                 {item.num}.
               </span>
-              <span className="flex-1">{renderInline(item.text, invert)}</span>
+              <span className="flex-1 min-w-0">{renderInline(item.text, invert)}</span>
             </li>
           ))}
         </ol>

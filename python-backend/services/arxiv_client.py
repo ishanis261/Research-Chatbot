@@ -6,9 +6,14 @@ Explicitly flags entries as preprints (not peer-reviewed) per academic integrity
 
 from typing import List, Dict, Any, Optional
 import httpx
+import logging
 import urllib.parse
-import xml.etree.ElementTree as ET
+import defusedxml.ElementTree as ET
+from defusedxml import DefusedXmlException
 from services.models import NormalizedPaper, Author
+from services.security import log_sanitized_error
+
+logger = logging.getLogger("researchmind.arxiv")
 
 ARXIV_API_URL = "https://export.arxiv.org/api/query"
 ATOM_NS = {"atom": "http://www.w3.org/2005/Atom", "arxiv": "http://arxiv.org/schemas/atom"}
@@ -91,6 +96,12 @@ class ArXivClient:
                     doi = doi_elem.text.strip() if doi_elem is not None and doi_elem.text else None
                     pdf_url = f"https://arxiv.org/pdf/{clean_arxiv_id}.pdf" if clean_arxiv_id else None
 
+                    canonical_url = (
+                        raw_id.replace("http://arxiv.org/", "https://arxiv.org/", 1)
+                        if raw_id
+                        else f"https://arxiv.org/abs/{clean_arxiv_id}"
+                    )
+
                     papers.append(NormalizedPaper(
                         id=f"arxiv:{clean_arxiv_id}",
                         title=title,
@@ -109,9 +120,10 @@ class ArXivClient:
                         domain="computer_science_ai",
                         is_peer_reviewed=False,  # Academic integrity: arXiv papers are preprints, not peer-reviewed
                         verification_status="verified_arxiv",
-                        url=raw_id or f"https://arxiv.org/abs/{clean_arxiv_id}"
+                        url=canonical_url
                     ))
 
                 return papers
-        except (httpx.TimeoutException, httpx.RequestError, ET.ParseError):
+        except (httpx.TimeoutException, httpx.RequestError, ET.ParseError, DefusedXmlException) as exc:
+            log_sanitized_error(logger, "arXiv search failed or returned unsafe/invalid XML", exc)
             return []

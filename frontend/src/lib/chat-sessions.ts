@@ -45,6 +45,9 @@ function sanitizeStoredMessage(msg: ChatMessage): ChatMessage {
     followups: msg.followups,
     retrieval_mode: msg.retrieval_mode,
     model_used: msg.model_used,
+    finish_reason: msg.finish_reason,
+    is_complete: msg.is_complete,
+    continuation_count: msg.continuation_count,
     document_id: msg.document_id,
     document_title: msg.document_title,
     workspace_id: msg.workspace_id,
@@ -102,6 +105,16 @@ export function saveActiveSessionId(sessionId: string): void {
   if (typeof window === 'undefined') return;
   try {
     window.localStorage.setItem(ACTIVE_SESSION_KEY, sessionId);
+  } catch {
+    // Ignore storage issues safely
+  }
+}
+
+export function clearStoredChatSessions(): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage.removeItem(STORAGE_KEY);
+    window.localStorage.removeItem(ACTIVE_SESSION_KEY);
   } catch {
     // Ignore storage issues safely
   }

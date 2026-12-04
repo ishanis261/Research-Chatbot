@@ -1,17 +1,23 @@
+
 'use client';
 
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { Paper, ResearchDomain } from '@/lib/types';
+import { formatNumber } from '@/lib/utils';
 import { DomainBadge } from './DomainBadge';
-import { formatNumber, generateBibTeX, sanitizeExternalUrl } from '@/lib/utils';
+import { CitationExportControls } from './CitationExportControls';
+import {
+  buildSafeArxivUrl,
+  buildSafeDoiUrl,
+  buildSafePubmedUrl,
+  sanitizeExternalUrl,
+} from '@/lib/url-safety';
+
 import {
   Bookmark,
   BookmarkCheck,
   ExternalLink,
   FileText,
-  Quote,
-  Check,
-  Copy,
   ChevronDown,
   ChevronUp,
   ShieldCheck,
@@ -35,19 +41,14 @@ export const PaperCard: React.FC<PaperCardProps> = ({
 }) => {
   const [isSaved, setIsSaved] = useState(paper.is_saved ?? false);
   const [showAbstract, setShowAbstract] = useState(false);
-  const [showBibTeX, setShowBibTeX] = useState(false);
-  const [copiedBib, setCopiedBib] = useState(false);
+
+  useEffect(() => {
+    setIsSaved(paper.is_saved ?? false);
+  }, [paper.is_saved]);
 
   const handleSave = () => {
     setIsSaved(!isSaved);
     if (onToggleSave) onToggleSave(paper.id);
-  };
-
-  const handleCopyBib = () => {
-    const bib = generateBibTeX(paper);
-    navigator.clipboard.writeText(bib);
-    setCopiedBib(true);
-    setTimeout(() => setCopiedBib(false), 2000);
   };
 
   const authorDisplay =
@@ -55,20 +56,24 @@ export const PaperCard: React.FC<PaperCardProps> = ({
       ? paper.authors.map((a) => a.name).join(', ')
       : 'Authors not reported';
 
-  const doiUrl = sanitizeExternalUrl(
-    paper.doi
-      ? paper.doi.startsWith('http')
-        ? paper.doi
-        : `https://doi.org/${paper.doi}`
-      : null
+  // Safely construct external URLs
+  const doiUrl = buildSafeDoiUrl(paper.doi);
+
+  const safePdfUrl = sanitizeExternalUrl(
+    paper.open_access_pdf,
+    { allowHttp: true }
   );
-  const safePdfUrl = sanitizeExternalUrl(paper.open_access_pdf);
+
+  const safeArxivUrl = buildSafeArxivUrl(paper.arxiv_id);
+  const safePubmedUrl = buildSafePubmedUrl(paper.pubmed_id);
 
   return (
     <article className="rounded-xl border border-border bg-surface p-5 shadow-subtle hover:border-border-strong transition-colors duration-150 space-y-3 text-ink-primary">
+
       {/* Header Metadata & Actions */}
       <div className="flex items-center justify-between gap-2 flex-wrap">
         <div className="flex items-center gap-1.5 flex-wrap">
+
           {paper.source && (
             <span className="text-[11px] font-medium text-ink-secondary bg-surface-muted border border-border px-2 py-0.5 rounded-md">
               {paper.source}
@@ -76,7 +81,10 @@ export const PaperCard: React.FC<PaperCardProps> = ({
           )}
 
           {showDomain && paper.domain && (
-            <DomainBadge domain={paper.domain as ResearchDomain} size="sm" />
+            <DomainBadge
+              domain={paper.domain as ResearchDomain}
+              size="sm"
+            />
           )}
 
           {paper.publication_year ? (
@@ -111,6 +119,7 @@ export const PaperCard: React.FC<PaperCardProps> = ({
         </div>
 
         <div className="flex items-center gap-1 ml-auto">
+
           {onSelectPaper && (
             <button
               type="button"
@@ -122,19 +131,9 @@ export const PaperCard: React.FC<PaperCardProps> = ({
               <Maximize2 className="w-3.5 h-3.5" />
             </button>
           )}
-          <button
-            type="button"
-            onClick={() => setShowBibTeX(!showBibTeX)}
-            className={`p-1.5 rounded-md transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40 ${
-              showBibTeX
-                ? 'bg-accent-soft text-accent'
-                : 'text-ink-muted hover:text-ink-primary hover:bg-surface-muted'
-            }`}
-            title="Export BibTeX Citation"
-            aria-label="Toggle BibTeX citation"
-          >
-            <Quote className="w-3.5 h-3.5" />
-          </button>
+
+          <CitationExportControls paper={paper} />
+
           <button
             type="button"
             onClick={handleSave}
@@ -146,7 +145,11 @@ export const PaperCard: React.FC<PaperCardProps> = ({
             title={isSaved ? 'Remove from Saved Library' : 'Save to Library'}
             aria-label={isSaved ? 'Remove from Saved Library' : 'Save to Library'}
           >
-            {isSaved ? <BookmarkCheck className="w-3.5 h-3.5" /> : <Bookmark className="w-3.5 h-3.5" />}
+            {isSaved ? (
+              <BookmarkCheck className="w-3.5 h-3.5" />
+            ) : (
+              <Bookmark className="w-3.5 h-3.5" />
+            )}
           </button>
         </div>
       </div>
@@ -161,10 +164,16 @@ export const PaperCard: React.FC<PaperCardProps> = ({
         >
           {paper.title}
         </h3>
-        <p className="text-xs text-ink-secondary line-clamp-1">{authorDisplay}</p>
+
+        <p className="text-xs text-ink-secondary line-clamp-1">
+          {authorDisplay}
+        </p>
+
         {(paper.journal_or_conference || paper.publisher) && (
           <p className="text-[11px] text-ink-muted">
-            {[paper.journal_or_conference, paper.publisher].filter(Boolean).join(' · ')}
+            {[paper.journal_or_conference, paper.publisher]
+              .filter(Boolean)
+              .join(' · ')}
           </p>
         )}
       </div>
@@ -173,7 +182,10 @@ export const PaperCard: React.FC<PaperCardProps> = ({
       <div className="text-xs text-ink-secondary leading-relaxed">
         {paper.abstract ? (
           <>
-            <p className={showAbstract ? '' : 'line-clamp-2'}>{paper.abstract}</p>
+            <p className={showAbstract ? '' : 'line-clamp-2'}>
+              {paper.abstract}
+            </p>
+
             <button
               type="button"
               onClick={() => setShowAbstract(!showAbstract)}
@@ -181,11 +193,13 @@ export const PaperCard: React.FC<PaperCardProps> = ({
             >
               {showAbstract ? (
                 <>
-                  Show less <ChevronUp className="w-3 h-3" />
+                  Show less
+                  <ChevronUp className="w-3 h-3" />
                 </>
               ) : (
                 <>
-                  Read abstract <ChevronDown className="w-3 h-3" />
+                  Read abstract
+                  <ChevronDown className="w-3 h-3" />
                 </>
               )}
             </button>
@@ -214,15 +228,20 @@ export const PaperCard: React.FC<PaperCardProps> = ({
 
       {/* Footer Links */}
       <div className="flex items-center justify-between pt-2.5 border-t border-border text-xs text-ink-secondary flex-wrap gap-2">
+
         <span className="font-medium text-ink-primary text-[11px]">
-          {paper.citation_count !== null && paper.citation_count !== undefined ? (
+          {paper.citation_count !== null &&
+          paper.citation_count !== undefined ? (
             `${formatNumber(paper.citation_count)} citations`
           ) : (
-            <span className="text-ink-muted italic font-normal">Citations not reported</span>
+            <span className="text-ink-muted italic font-normal">
+              Citations not reported
+            </span>
           )}
         </span>
 
         <div className="flex items-center gap-3 text-[11px]">
+
           {safePdfUrl && (
             <a
               href={safePdfUrl}
@@ -234,6 +253,7 @@ export const PaperCard: React.FC<PaperCardProps> = ({
               PDF
             </a>
           )}
+
           {doiUrl && (
             <a
               href={doiUrl}
@@ -245,9 +265,10 @@ export const PaperCard: React.FC<PaperCardProps> = ({
               <ExternalLink className="w-3 h-3" />
             </a>
           )}
-          {paper.arxiv_id && (
+
+          {safeArxivUrl && paper.arxiv_id && (
             <a
-              href={`https://arxiv.org/abs/${encodeURIComponent(paper.arxiv_id)}`}
+              href={safeArxivUrl}
               target="_blank"
               rel="noopener noreferrer"
               className="inline-flex items-center gap-1 text-ink-secondary hover:text-ink-primary font-mono hover:underline"
@@ -255,9 +276,10 @@ export const PaperCard: React.FC<PaperCardProps> = ({
               arXiv:{paper.arxiv_id}
             </a>
           )}
-          {paper.pubmed_id && (
+
+          {safePubmedUrl && paper.pubmed_id && (
             <a
-              href={`https://pubmed.ncbi.nlm.nih.gov/${encodeURIComponent(paper.pubmed_id)}/`}
+              href={safePubmedUrl}
               target="_blank"
               rel="noopener noreferrer"
               className="inline-flex items-center gap-1 text-ink-secondary hover:text-ink-primary font-mono hover:underline"
@@ -265,39 +287,10 @@ export const PaperCard: React.FC<PaperCardProps> = ({
               PMID:{paper.pubmed_id}
             </a>
           )}
+
         </div>
       </div>
 
-      {/* Expandable BibTeX */}
-      {showBibTeX && (
-        <div className="p-3 bg-surface-subtle border border-border rounded-lg text-xs font-mono space-y-2">
-          <div className="flex items-center justify-between text-ink-secondary">
-            <span className="text-[10px] font-sans font-semibold uppercase tracking-wider">
-              BibTeX Citation
-            </span>
-            <button
-              type="button"
-              onClick={handleCopyBib}
-              className="inline-flex items-center gap-1 text-[11px] text-accent hover:text-accent-hover font-sans font-medium"
-            >
-              {copiedBib ? (
-                <>
-                  <Check className="w-3.5 h-3.5 text-status-success" />
-                  <span className="text-status-success">Copied</span>
-                </>
-              ) : (
-                <>
-                  <Copy className="w-3.5 h-3.5" />
-                  <span>Copy</span>
-                </>
-              )}
-            </button>
-          </div>
-          <pre className="overflow-x-auto text-ink-primary text-[11px] leading-relaxed max-h-40">
-            {generateBibTeX(paper)}
-          </pre>
-        </div>
-      )}
     </article>
   );
 };

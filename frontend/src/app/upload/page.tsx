@@ -14,15 +14,18 @@ import {
   AlertCircle,
   X,
   RefreshCw,
+  Download,
 } from 'lucide-react';
-import { MOCK_PROJECTS } from '@/lib/mock-data';
-import { UploadedDoc, ResearchDomain } from '@/lib/types';
+import { UploadedDoc, ResearchDomain, ProjectWorkspace } from '@/lib/types';
 import { DOMAIN_LIST } from '@/lib/domains';
 import {
   listDocuments,
+  listProjectsApi,
+  getDocumentDownloadUrlApi,
   uploadPdfDocument,
   deleteDocument,
 } from '@/lib/api';
+import { sanitizeExternalUrl } from '@/lib/url-safety';
 import { DomainBadge } from '@/components/academic/DomainBadge';
 import { DocumentSummaryModal } from '@/components/academic/DocumentSummaryModal';
 import { Card } from '@/components/ui/Card';
@@ -33,16 +36,18 @@ import { EmptyState } from '@/components/ui/EmptyState';
 export default function UploadPage() {
   const router = useRouter();
   const [documents, setDocuments] = useState<UploadedDoc[]>([]);
+  const [projects, setProjects] = useState<ProjectWorkspace[]>([]);
   const [isLoadingDocs, setIsLoadingDocs] = useState(true);
   const [isDragging, setIsDragging] = useState(false);
   const [isUploading, setIsUploading] = useState(false);
   const [uploadProgress, setUploadProgress] = useState(0);
-  const [selectedWorkspace, setSelectedWorkspace] = useState(MOCK_PROJECTS[0].id);
+  const [selectedWorkspace, setSelectedWorkspace] = useState('');
   const [selectedDomain, setSelectedDomain] = useState<ResearchDomain>('medical_healthcare');
   const [uploadStatus, setUploadStatus] = useState<string | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [successMessage, setSuccessMessage] = useState<string | null>(null);
   const [deletingId, setDeletingId] = useState<string | null>(null);
+  const [downloadingId, setDownloadingId] = useState<string | null>(null);
 
   const [selectedDocForSummary, setSelectedDocForSummary] = useState<UploadedDoc | null>(null);
   const [isSummaryOpen, setIsSummaryOpen] = useState(false);
@@ -68,6 +73,11 @@ export default function UploadPage() {
 
   useEffect(() => {
     loadBackendDocs();
+    listProjectsApi()
+      .then((items) => setProjects(items))
+      .catch(() => {
+        // Non-blocking: user may have no projects or offline backend
+      });
   }, []);
 
   const handleDragOver = (e: React.DragEvent) => {
@@ -95,9 +105,23 @@ export default function UploadPage() {
     }
   };
 
+  const MAX_CLIENT_UPLOAD_BYTES = 20 * 1024 * 1024;
+
   const processFileUpload = async (file: File) => {
     if (!file.name.toLowerCase().endsWith('.pdf')) {
       setErrorMessage('Only PDF files (.pdf) are supported for scientific analysis.');
+      setSuccessMessage(null);
+      return;
+    }
+
+    if (file.size === 0) {
+      setErrorMessage('The selected PDF file is empty.');
+      setSuccessMessage(null);
+      return;
+    }
+
+    if (file.size > MAX_CLIENT_UPLOAD_BYTES) {
+      setErrorMessage('PDF file exceeds the maximum allowed upload size of 20 MB.');
       setSuccessMessage(null);
       return;
     }
@@ -113,7 +137,7 @@ export default function UploadPage() {
       setUploadStatus('Extracting multi-column sections, page anchors, and chunks...');
       const savedDoc = await uploadPdfDocument(
         file,
-        selectedWorkspace,
+        selectedWorkspace || undefined,
         selectedDomain
       );
 
@@ -197,7 +221,8 @@ export default function UploadPage() {
             onChange={(e) => setSelectedWorkspace(e.target.value)}
             className="w-full h-9 text-xs bg-surface-subtle border border-border rounded-lg px-3 text-ink-primary focus:outline-none focus:bg-surface focus:border-accent"
           >
-            {MOCK_PROJECTS.map((p) => (
+            <option value="">No Workspace (General Library)</option>
+            {projects.map((p) => (
               <option key={p.id} value={p.id}>
                 {p.title} ({p.domain})
               </option>
@@ -261,7 +286,7 @@ export default function UploadPage() {
               Drag and drop your academic PDF here
             </p>
             <p className="text-xs text-ink-secondary mt-1">
-              or click to browse from your device (PDF files up to 50 MB)
+              or click to browse from your device (PDF files up to 20 MB)
             </p>
           </div>
           <div className="flex items-center justify-center gap-3 text-[11px] text-ink-secondary">
@@ -405,7 +430,7 @@ export default function UploadPage() {
                     </div>
                   </div>
 
-                  <div className="flex items-center gap-2 self-end sm:self-center shrink-0">
+                  <div className="flex items-center gap-2 self-end sm:self-center shrink-0 flex-wrap">
                     <Button
                       variant="primary"
                       size="sm"
@@ -416,6 +441,40 @@ export default function UploadPage() {
                     >
                       <Sparkles className="w-3.5 h-3.5" />
                       View Summary &amp; Ask AI
+                    </Button>
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      disabled={downloadingId === doc.id}
+                      onClick={async () => {
+                        if (downloadingId) return;
+                        setDownloadingId(doc.id);
+                        try {
+                          const { url } = await getDocumentDownloadUrlApi(doc.id);
+                          const safeUrl = sanitizeExternalUrl(url, { allowHttp: true });
+                          if (safeUrl) {
+                            window.open(safeUrl, '_blank', 'noopener,noreferrer');
+                          } else {
+                            setErrorMessage('Invalid download URL returned for PDF.');
+                          }
+                        } catch (err) {
+                          const msg =
+                            err instanceof Error
+                              ? err.message
+                              : 'Unable to generate PDF download link.';
+                          setErrorMessage(msg);
+                        } finally {
+                          setDownloadingId(null);
+                        }
+                      }}
+                      title="Open private PDF via signed URL"
+                    >
+                      {downloadingId === doc.id ? (
+                        <RefreshCw className="w-3.5 h-3.5 animate-spin text-ink-secondary" />
+                      ) : (
+                        <Download className="w-3.5 h-3.5 text-ink-secondary" />
+                      )}
+                      PDF
                     </Button>
                     <Button
                       variant="outline"

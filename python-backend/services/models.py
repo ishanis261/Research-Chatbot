@@ -80,8 +80,11 @@ class ChatRequest(BaseModel):
     message: str = Field(..., min_length=1, max_length=8000)
     domain: Optional[str] = Field("computer_science_ai", max_length=64)
     document_id: Optional[str] = Field(None, max_length=128)
+    project_id: Optional[str] = Field(None, max_length=128)
     workspace_id: Optional[str] = Field(None, max_length=128)
     workspace_title: Optional[str] = Field(None, max_length=200)
+    session_id: Optional[str] = Field(None, max_length=128)
+    is_retry: bool = False
     history: Optional[List[Dict[str, str]]] = Field(default_factory=list, max_length=50)
 
 
@@ -95,4 +98,7 @@ class ChatResponse(BaseModel):
     is_suggestion: bool = False
     retrieval_mode: Optional[str] = None
     model_used: Optional[str] = None
+    finish_reason: Optional[str] = None
+    is_complete: bool = True
+    continuation_count: int = 0
     filters_detected: Dict[str, Any] = Field(default_factory=dict)

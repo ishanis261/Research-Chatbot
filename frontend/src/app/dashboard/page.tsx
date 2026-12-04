@@ -19,12 +19,8 @@ import {
   Globe,
   ShieldCheck,
 } from 'lucide-react';
-import {
-  MOCK_PAPERS,
-  MOCK_PROJECTS,
-  MOCK_UPLOADED_DOCS,
-  CURRENT_USER,
-} from '@/lib/mock-data';
+import { formatWelcomeGreeting } from '@/lib/user-profile';
+import { useAuthProfile } from '@/components/auth/AuthProfileProvider';
 import { PaperCard } from '@/components/academic/PaperCard';
 import { PaperDetailModal } from '@/components/academic/PaperDetailModal';
 import { DocumentSummaryModal } from '@/components/academic/DocumentSummaryModal';
@@ -34,8 +30,12 @@ import { Card } from '@/components/ui/Card';
 import { Button } from '@/components/ui/Button';
 import { Badge } from '@/components/ui/Badge';
 import { DOMAIN_LIST, RESEARCH_DOMAINS } from '@/lib/domains';
-import { listDocuments } from '@/lib/api';
-import { Paper, ResearchDomain, UploadedDoc } from '@/lib/types';
+import {
+  listDocuments,
+  listLibraryPapersApi,
+  listProjectsApi,
+} from '@/lib/api';
+import { Paper, ProjectWorkspace, ResearchDomain, UploadedDoc } from '@/lib/types';
 
 const RESEARCH_SUGGESTIONS: {
   title: string;
@@ -65,36 +65,63 @@ const RESEARCH_SUGGESTIONS: {
 
 export default function DashboardPage() {
   const router = useRouter();
+  const { profile: authProfile, loading: profileLoading } = useAuthProfile();
+  const profile = authProfile || {
+    id: '', full_name: 'Researcher', email: '', institution: '',
+    primary_domain: 'computer_science_ai' as ResearchDomain, role: 'researcher'
+  };
+  const hydrated = !profileLoading;
   const [activeDomain, setActiveDomain] = useState<ResearchDomain>(
-    CURRENT_USER.primary_domain
+    profile.primary_domain
   );
+  const [hasManualDomainSelection, setHasManualDomainSelection] = useState(false);
   const [heroQuery, setHeroQuery] = useState('');
-  const [documents, setDocuments] = useState<UploadedDoc[]>(MOCK_UPLOADED_DOCS);
+  const [projects, setProjects] = useState<ProjectWorkspace[]>([]);
+  const [savedPapers, setSavedPapers] = useState<Paper[]>([]);
+  const [documents, setDocuments] = useState<UploadedDoc[]>([]);
   const [selectedPaper, setSelectedPaper] = useState<Paper | null>(null);
   const [selectedDoc, setSelectedDoc] = useState<UploadedDoc | null>(null);
   const [isSummaryOpen, setIsSummaryOpen] = useState(false);
 
+  useEffect(() => {
+    if (hydrated && !hasManualDomainSelection) {
+      setActiveDomain(profile.primary_domain);
+    }
+  }, [hydrated, hasManualDomainSelection, profile.primary_domain]);
+
   const activeMeta = RESEARCH_DOMAINS[activeDomain];
 
-  // Fetch uploaded documents from FastAPI if available (falls back to MOCK_UPLOADED_DOCS)
+  // Fetch authenticated user's persisted projects, saved papers, and PDFs from backend
   useEffect(() => {
-    async function loadDocs() {
-      try {
-        const data = await listDocuments();
-        if (data.length > 0) {
-          setDocuments(data);
-        }
-      } catch {
-        // Keep mock fallback when backend is offline
-      }
-    }
-    loadDocs();
-  }, []);
+    if (!hydrated || !profile.id) return;
+    let cancelled = false;
 
-  const savedPapersCount = MOCK_PAPERS.filter((p) => p.is_saved).length;
-  const filteredPapers = MOCK_PAPERS.filter((p) => p.domain === activeDomain);
+    async function loadUserWorkspaceData() {
+      const [projRes, libRes, docsRes] = await Promise.allSettled([
+        listProjectsApi(),
+        listLibraryPapersApi(),
+        listDocuments(),
+      ]);
+      if (cancelled) return;
+      if (projRes.status === 'fulfilled') setProjects(projRes.value);
+      if (libRes.status === 'fulfilled') setSavedPapers(libRes.value);
+      if (docsRes.status === 'fulfilled') setDocuments(docsRes.value);
+    }
+
+    loadUserWorkspaceData();
+    return () => {
+      cancelled = true;
+    };
+  }, [hydrated, profile.id]);
+
+  const savedPapersCount = savedPapers.length;
+  const filteredSaved = savedPapers.filter((p) => p.domain === activeDomain);
   const displayPapers =
-    filteredPapers.length > 0 ? filteredPapers : MOCK_PAPERS.slice(0, 3);
+    filteredSaved.length > 0
+      ? filteredSaved
+      : savedPapers.length > 0
+      ? savedPapers.slice(0, 4)
+      : [];
 
   const handleHeroSearch = (e: React.FormEvent) => {
     e.preventDefault();
@@ -116,12 +143,14 @@ export default function DashboardPage() {
           <div className="space-y-1.5">
             <div className="flex items-center gap-2 flex-wrap">
               <DomainBadge domain={activeDomain} size="sm" />
-              <span className="text-[11px] text-ink-secondary">
-                {CURRENT_USER.institution}
-              </span>
+              {profile.institution && (
+                <span className="text-[11px] text-ink-secondary">
+                  {profile.institution}
+                </span>
+              )}
             </div>
             <h1 className="text-xl sm:text-2xl font-semibold text-ink-primary tracking-tight">
-              Welcome back, {CURRENT_USER.full_name}
+              {formatWelcomeGreeting(profile.full_name)}
             </h1>
             <p className="text-xs text-ink-secondary max-w-2xl">
               Search verified literature across OpenAlex, arXiv, PubMed, and Semantic Scholar, inspect uploaded PDFs, or synthesize citations in your workspaces.
@@ -179,7 +208,10 @@ export default function DashboardPage() {
               <button
                 key={dom.id}
                 type="button"
-                onClick={() => setActiveDomain(dom.id)}
+                onClick={() => {
+                  setHasManualDomainSelection(true);
+                  setActiveDomain(dom.id);
+                }}
                 className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-[11px] font-medium border transition-colors ${active
                   ? 'bg-accent-soft text-accent border-accent-border font-semibold'
                   : 'bg-surface text-ink-secondary border-border hover:text-ink-primary hover:bg-surface-subtle'
@@ -199,18 +231,18 @@ export default function DashboardPage() {
       {/* Clinical Notice */}
       {activeMeta.isClinical && <ClinicalDisclaimerBanner />}
 
-      {/* Research Statistics (derived directly from workspace & catalog data) */}
+      {/* Research Statistics (derived directly from user workspace & library data) */}
       <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
         <Card className="p-4 space-y-1.5">
           <div className="flex items-center justify-between text-ink-secondary">
-            <span className="text-xs font-medium">Cataloged Papers</span>
+            <span className="text-xs font-medium">Saved Papers</span>
             <BookOpen className="w-4 h-4 text-accent" />
           </div>
           <div className="text-2xl font-semibold text-ink-primary">
-            {MOCK_PAPERS.length}
+            {savedPapersCount}
           </div>
           <p className="text-[11px] text-ink-secondary">
-            {savedPapersCount} saved across 7 disciplines
+            Persisted in your personal library
           </p>
         </Card>
 
@@ -220,11 +252,11 @@ export default function DashboardPage() {
             <FolderKanban className="w-4 h-4 text-accent" />
           </div>
           <div className="text-2xl font-semibold text-ink-primary">
-            {MOCK_PROJECTS.length}
+            {projects.length}
           </div>
           <p className="text-[11px] text-ink-secondary">
-            {MOCK_PROJECTS.filter((p) => p.is_private).length} private ·{' '}
-            {MOCK_PROJECTS.filter((p) => !p.is_private).length} shared
+            {projects.filter((p) => p.is_private).length} private ·{' '}
+            {projects.filter((p) => !p.is_private).length} shared
           </p>
         </Card>
 
@@ -272,36 +304,45 @@ export default function DashboardPage() {
               </Link>
             </div>
             <div className="space-y-2.5">
-              {MOCK_PROJECTS.map((project) => (
-                <Link key={project.id} href="/projects" className="block">
-                  <Card interactive className="p-4 space-y-2">
-                    <div className="flex items-center justify-between gap-2">
-                      <DomainBadge domain={project.domain} size="sm" />
-                      <span className="inline-flex items-center gap-1 text-[11px] text-ink-muted">
-                        {project.is_private ? (
-                          <>
-                            <Lock className="w-3 h-3" /> Private
-                          </>
-                        ) : (
-                          <>
-                            <Globe className="w-3 h-3 text-status-success" /> Shared
-                          </>
-                        )}
-                      </span>
-                    </div>
-                    <h3 className="text-xs font-semibold text-ink-primary line-clamp-1">
-                      {project.title}
-                    </h3>
-                    <p className="text-[11px] text-ink-secondary line-clamp-2 leading-relaxed">
-                      {project.description}
-                    </p>
-                    <div className="flex items-center justify-between pt-2 border-t border-border text-[11px] text-ink-muted">
-                      <span>{project.paper_count} papers</span>
-                      <span>{project.citation_count} citations</span>
-                    </div>
-                  </Card>
-                </Link>
-              ))}
+              {projects.length > 0 ? (
+                projects.slice(0, 3).map((project) => (
+                  <Link key={project.id} href="/projects" className="block">
+                    <Card interactive className="p-4 space-y-2">
+                      <div className="flex items-center justify-between gap-2">
+                        <DomainBadge domain={project.domain} size="sm" />
+                        <span className="inline-flex items-center gap-1 text-[11px] text-ink-muted">
+                          {project.is_private ? (
+                            <>
+                              <Lock className="w-3 h-3" /> Private
+                            </>
+                          ) : (
+                            <>
+                              <Globe className="w-3 h-3 text-status-success" /> Shared
+                            </>
+                          )}
+                        </span>
+                      </div>
+                      <h3 className="text-xs font-semibold text-ink-primary line-clamp-1">
+                        {project.title}
+                      </h3>
+                      <p className="text-[11px] text-ink-secondary line-clamp-2 leading-relaxed">
+                        {project.description}
+                      </p>
+                      <div className="flex items-center justify-between pt-2 border-t border-border text-[11px] text-ink-muted">
+                        <span>{project.paper_count} papers</span>
+                        <span>{project.citation_count} citations</span>
+                      </div>
+                    </Card>
+                  </Link>
+                ))
+              ) : (
+                <Card className="p-4 text-xs text-ink-secondary space-y-2">
+                  <p>No research workspaces created yet.</p>
+                  <Link href="/projects?new=1" className="text-accent font-medium hover:underline inline-flex items-center gap-1">
+                    Create your first workspace <ArrowRight className="w-3 h-3" />
+                  </Link>
+                </Card>
+              )}
             </div>
           </section>
 
@@ -319,51 +360,60 @@ export default function DashboardPage() {
               </Link>
             </div>
             <div className="space-y-2.5">
-              {documents.slice(0, 3).map((doc) => {
-                const title = doc.inferred_title || doc.title || doc.filename;
-                const pages = doc.pages ?? doc.total_pages ?? 0;
-                const chunks = doc.chunk_count ?? doc.chunks_count ?? 0;
-                return (
-                  <Card key={doc.id} interactive className="p-3.5 space-y-2">
-                    <div className="flex items-start justify-between gap-2">
-                      <div className="min-w-0">
-                        <h3 className="text-xs font-semibold text-ink-primary truncate">
-                          {title}
-                        </h3>
-                        <p className="text-[11px] text-ink-muted font-mono truncate mt-0.5">
-                          {doc.filename} · {pages}p · {chunks} chunks
-                        </p>
+              {documents.length > 0 ? (
+                documents.slice(0, 3).map((doc) => {
+                  const title = doc.inferred_title || doc.title || doc.filename;
+                  const pages = doc.pages ?? doc.total_pages ?? 0;
+                  const chunks = doc.chunk_count ?? doc.chunks_count ?? 0;
+                  return (
+                    <Card key={doc.id} interactive className="p-3.5 space-y-2">
+                      <div className="flex items-start justify-between gap-2">
+                        <div className="min-w-0">
+                          <h3 className="text-xs font-semibold text-ink-primary truncate">
+                            {title}
+                          </h3>
+                          <p className="text-[11px] text-ink-muted font-mono truncate mt-0.5">
+                            {doc.filename} · {pages}p · {chunks} chunks
+                          </p>
+                        </div>
+                        <Badge variant="success" size="sm">
+                          Indexed
+                        </Badge>
                       </div>
-                      <Badge variant="success" size="sm">
-                        Indexed
-                      </Badge>
-                    </div>
-                    <div className="flex items-center gap-2 pt-1">
-                      <Button
-                        variant="outline"
-                        size="xs"
-                        onClick={() => {
-                          setSelectedDoc(doc);
-                          setIsSummaryOpen(true);
-                        }}
-                      >
-                        <Sparkles className="w-3 h-3 text-accent" />
-                        Summary &amp; Q&amp;A
-                      </Button>
-                      <Button
-                        variant="ghost"
-                        size="xs"
-                        onClick={() =>
-                          router.push(`/chat?doc=${encodeURIComponent(doc.id)}`)
-                        }
-                      >
-                        <MessageSquare className="w-3 h-3" />
-                        Chat
-                      </Button>
-                    </div>
-                  </Card>
-                );
-              })}
+                      <div className="flex items-center gap-2 pt-1">
+                        <Button
+                          variant="outline"
+                          size="xs"
+                          onClick={() => {
+                            setSelectedDoc(doc);
+                            setIsSummaryOpen(true);
+                          }}
+                        >
+                          <Sparkles className="w-3 h-3 text-accent" />
+                          Summary &amp; Q&amp;A
+                        </Button>
+                        <Button
+                          variant="ghost"
+                          size="xs"
+                          onClick={() =>
+                            router.push(`/chat?doc=${encodeURIComponent(doc.id)}`)
+                          }
+                        >
+                          <MessageSquare className="w-3 h-3" />
+                          Chat
+                        </Button>
+                      </div>
+                    </Card>
+                  );
+                })
+              ) : (
+                <Card className="p-4 text-xs text-ink-secondary space-y-2">
+                  <p>No private PDFs uploaded yet.</p>
+                  <Link href="/upload" className="text-accent font-medium hover:underline inline-flex items-center gap-1">
+                    Upload a research PDF <ArrowRight className="w-3 h-3" />
+                  </Link>
+                </Card>
+              )}
             </div>
           </section>
 
@@ -403,12 +453,12 @@ export default function DashboardPage() {
           <div className="flex items-center justify-between flex-wrap gap-2">
             <div>
               <h2 className="text-sm font-semibold text-ink-primary">
-                Recently Explored Literature
+                Your Saved Literature
               </h2>
               <p className="text-xs text-ink-secondary">
-                {filteredPapers.length > 0
-                  ? `Showing cataloged papers in ${activeMeta.label}`
-                  : `Showing featured multidisciplinary papers`}
+                {savedPapers.length > 0
+                  ? `Showing your saved papers in ${activeMeta.label}`
+                  : 'Papers you save from Discover will appear here.'}
               </p>
             </div>
             <Link
@@ -420,13 +470,25 @@ export default function DashboardPage() {
           </div>
 
           <div className="space-y-3">
-            {displayPapers.map((paper) => (
-              <PaperCard
-                key={paper.id}
-                paper={paper}
-                onSelectPaper={(p) => setSelectedPaper(p)}
-              />
-            ))}
+            {displayPapers.length > 0 ? (
+              displayPapers.map((paper) => (
+                <PaperCard
+                  key={paper.id}
+                  paper={paper}
+                  onSelectPaper={(p) => setSelectedPaper(p)}
+                />
+              ))
+            ) : (
+              <Card className="p-5 text-sm text-ink-secondary">
+                <p>Your library is empty.</p>
+                <Link
+                  href="/discover"
+                  className="mt-2 inline-flex items-center gap-1 text-xs font-medium text-accent hover:underline"
+                >
+                  Discover papers <ArrowRight className="w-3 h-3" />
+                </Link>
+              </Card>
+            )}
           </div>
         </div>
       </div>

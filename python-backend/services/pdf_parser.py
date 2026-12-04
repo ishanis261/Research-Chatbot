@@ -8,9 +8,62 @@ and intelligent AI questions about the uploaded PDF.
 """
 
 import fitz  # PyMuPDF
+import logging
 import os
 import re
-from typing import List, Dict, Any, Optional
+from typing import List, Dict, Any, Optional, Tuple
+
+from services.gemini_content import GoogleGenAIContentService
+from services.security import is_valid_pdf_signature, log_sanitized_error
+
+logger = logging.getLogger("researchmind.pdf_parser")
+
+DEFAULT_MAX_PDF_PAGES = 300
+MIN_EXTRACTABLE_PAGE_CHARS = 20
+MAX_OCR_PAGES = 5
+
+
+class PDFSecurityError(Exception):
+    """Base validation/limit exception for PDF parsing."""
+
+    def __init__(self, detail: str, status_code: int = 400):
+        super().__init__(detail)
+        self.detail = detail
+        self.status_code = status_code
+
+
+class PDFValidationError(PDFSecurityError):
+    """Raised when uploaded bytes are not a valid, readable, non-encrypted PDF."""
+
+    def __init__(self, detail: str = "Invalid or corrupted PDF file."):
+        super().__init__(detail, status_code=400)
+
+
+class PDFPageLimitError(PDFSecurityError):
+    """Raised when a PDF exceeds the configured maximum page limit."""
+
+    def __init__(self, detail: str):
+        super().__init__(detail, status_code=413)
+
+
+class PDFOCRProcessingError(PDFSecurityError):
+    """Raised when the OCR service cannot process a scanned PDF."""
+
+    def __init__(
+        self,
+        detail: str = "OCR could not process this scanned PDF. Please retry or upload a text-enabled PDF.",
+    ):
+        super().__init__(detail, status_code=503)
+
+
+def get_max_pdf_pages() -> int:
+    raw = os.getenv("MAX_PDF_PAGES", "").strip()
+    if not raw:
+        return DEFAULT_MAX_PDF_PAGES
+    try:
+        return max(1, min(int(raw), 5000))
+    except ValueError:
+        return DEFAULT_MAX_PDF_PAGES
 
 SECTION_REGEXES = {
     "abstract": re.compile(r"^(abstract|summary|executive summary)", re.IGNORECASE),
@@ -25,36 +78,53 @@ SECTION_REGEXES = {
 
 
 class AcademicPDFParser:
-    def __init__(self, target_chunk_size: int = 500, overlap: int = 80):
+    def __init__(
+        self,
+        target_chunk_size: int = 500,
+        overlap: int = 80,
+        max_pages: Optional[int] = None,
+        ocr_service: Optional[Any] = None,
+    ):
         self.target_chunk_size = target_chunk_size
         self.overlap = overlap
+        self.max_pages = max_pages
+        self.ocr_service = ocr_service or GoogleGenAIContentService()
 
     def parse_pdf_bytes(self, pdf_bytes: bytes) -> Dict[str, Any]:
         """
-        Parses an academic PDF into structured sections, metadata,
+        Validates and parses an academic PDF into structured sections, metadata,
         traceable chunks, executive summaries, and suggested questions.
         """
-        try:
-            max_pages = max(1, int(os.getenv("MAX_PDF_PAGES", "200")))
-        except ValueError:
-            max_pages = 200
+        if not pdf_bytes:
+            raise PDFValidationError("Uploaded PDF file is empty.")
+        if not is_valid_pdf_signature(pdf_bytes):
+            raise PDFValidationError("File content is not a valid PDF document (missing %PDF signature).")
 
-        doc = fitz.open(stream=pdf_bytes, filetype="pdf")
+        page_limit = self.max_pages if self.max_pages is not None else get_max_pdf_pages()
+        doc = None
         try:
+            doc = fitz.open(stream=pdf_bytes, filetype="pdf")
+            if getattr(doc, "needs_pass", False):
+                raise PDFValidationError("Encrypted or password-protected PDF files are not supported.")
+
             total_pages = len(doc)
-            if total_pages == 0:
-                raise ValueError("PDF contains zero pages.")
-            if total_pages > max_pages:
-                raise ValueError(f"PDF exceeds maximum supported page count of {max_pages}.")
+            if total_pages <= 0:
+                raise PDFValidationError("Uploaded PDF contains no readable pages.")
+            if total_pages > page_limit:
+                raise PDFPageLimitError(
+                    f"PDF has {total_pages} pages, exceeding the maximum allowed limit of {page_limit} pages."
+                )
 
             # Extract native PDF metadata
             doc_metadata = doc.metadata or {}
-            raw_title = doc_metadata.get("title", "")
-            author_string = doc_metadata.get("author", "")
+            raw_title = (doc_metadata.get("title") or "").strip()[:250]
+            author_string = (doc_metadata.get("author") or "").strip()[:200]
 
             extracted_pages: List[Dict[str, Any]] = []
             full_text_blocks: List[Dict[str, Any]] = []
             section_first_pages: Dict[str, int] = {}
+            scanned_pages: List[int] = []
+            section_by_page: Dict[int, str] = {}
 
             current_section = "front_matter"
 
@@ -66,7 +136,7 @@ class AcademicPDFParser:
                 page_text = []
                 for block in text_blocks:
                     # block format: (x0, y0, x1, y1, text, block_no, block_type)
-                    text = block[4].strip()
+                    text = str(block[4]).strip()
                     if not text:
                         continue
 
@@ -85,12 +155,92 @@ class AcademicPDFParser:
                     })
                     page_text.append(text)
 
+                joined_page_text = "\n\n".join(page_text)
                 extracted_pages.append({
                     "page_number": page_num + 1,
-                    "text": "\n\n".join(page_text)
+                    "text": joined_page_text
                 })
+                section_by_page[page_num + 1] = current_section
+                if len(re.sub(r"\s+", "", joined_page_text)) < MIN_EXTRACTABLE_PAGE_CHARS:
+                    scanned_pages.append(page_num + 1)
+
+            if scanned_pages:
+                pages_to_ocr = scanned_pages[:MAX_OCR_PAGES]
+                if len(scanned_pages) > MAX_OCR_PAGES:
+                    logger.warning(
+                        "PDF has %d sparse-text pages; OCR limited to the first %d pages",
+                        len(scanned_pages),
+                        MAX_OCR_PAGES,
+                    )
+
+                rendered_pages: List[Tuple[int, bytes]] = []
+                for page_number in pages_to_ocr:
+                    page = doc[page_number - 1]
+                    pixmap = page.get_pixmap(
+                        matrix=fitz.Matrix(1.5, 1.5),
+                        alpha=False,
+                    )
+                    rendered_pages.append((page_number, pixmap.tobytes("png")))
+
+                try:
+                    ocr_results = self.ocr_service.extract_text_from_images(
+                        rendered_pages
+                    )
+                except Exception as exc:
+                    log_sanitized_error(
+                        logger,
+                        "Gemini OCR failed for scanned PDF pages",
+                        exc,
+                        level=logging.WARNING,
+                    )
+                    raise PDFOCRProcessingError() from exc
+
+                for page_number, ocr_text in ocr_results.items():
+                    ocr_text = str(ocr_text or "").strip()
+                    if not ocr_text:
+                        continue
+
+                    extracted_pages[page_number - 1]["text"] = ocr_text
+                    full_text_blocks = [
+                        block
+                        for block in full_text_blocks
+                        if block["page_number"] != page_number
+                    ]
+                    section = section_by_page.get(page_number, "front_matter")
+                    detected_section = self._detect_section_header(ocr_text)
+                    if detected_section:
+                        section = detected_section
+                        section_first_pages.setdefault(section, page_number)
+                    full_text_blocks.append(
+                        {
+                            "page_number": page_number,
+                            "section": section,
+                            "bbox": None,
+                            "text": ocr_text,
+                        }
+                    )
+
+                if not any(
+                    re.sub(r"\s+", "", page["text"])
+                    for page in extracted_pages
+                ):
+                    raise PDFValidationError(
+                        "This PDF appears to be an unreadable scan: no text could be "
+                        "extracted by OCR. Please upload a clearer or text-enabled PDF."
+                    )
+        except PDFSecurityError:
+            raise
+        except Exception as exc:
+            log_sanitized_error(logger, "PyMuPDF failed to parse uploaded PDF", exc)
+            raise PDFValidationError(
+                "Unable to parse PDF file. Ensure it is a valid, uncorrupted PDF document."
+            ) from exc
         finally:
-            doc.close()
+            if doc is not None:
+                try:
+                    doc.close()
+                except Exception:
+                    pass
 
         # Infer title if metadata is empty (first high-confidence text block on page 1)
         inferred_title = raw_title

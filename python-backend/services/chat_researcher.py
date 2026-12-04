@@ -3,24 +3,32 @@ Chat Researcher Service for ResearchMind AI.
 Orchestrates:
 1. Natural-language intent & filter extraction (year, author, topic, related work)
 2. Selective multi-source scholarly retrieval via AcademicAggregator
-3. Grounded uploaded PDF chunk retrieval via DocumentStore
+3. Grounded uploaded PDF chunk retrieval via the authenticated Supabase repository
 4. Real AI synthesis via GeminiResearcherService (google-genai)
 """
 
+import asyncio
 import re
-from typing import Any, Dict, List, Optional
+from typing import Any, Awaitable, Callable, Dict, List, Optional
+
+from fastapi import HTTPException
 
 from services.aggregator import AcademicAggregator
-from services.doc_store import DocumentStore, document_store as default_doc_store
+from services.auth import AuthenticatedUser
 from services.gemini_researcher import (
     GeminiResearcherService,
     ResearchContext,
+    GeminiSynthesisResult,
 )
 from services.models import Author, ChatCitation, ChatResponse, NormalizedPaper
+from services.supabase_store import SupabaseRepository, supabase_store as default_supabase_store
 
 
 class DocumentNotFoundError(Exception):
     """Raised when a caller requests a document_id that does not exist."""
+
+class ProjectNotFoundError(Exception):
+    """Raised when a caller requests a project that does not exist or is not owned."""
 
 
 RETRIEVAL_CUE_PATTERNS = [
@@ -42,17 +50,183 @@ CONCEPTUAL_EXCLUSION_PATTERNS = [
     r"\bexplain\s+(?:this|that|it|the\s+concept)\s+simply\b",
 ]
 
+GREETING_PATTERN = re.compile(
+    r"^\s*(?:(?:hi|hello|hey|good\s+(?:morning|afternoon|evening))"
+    r"(?:\s+there)?[!,. ]*)+$",
+    re.IGNORECASE,
+)
+CAPABILITY_PATTERN = re.compile(
+    r"^\s*(?:(?:hi|hello|hey)[,!. ]+)?"
+    r"(?:what\s+can\s+you\s+do|what\s+can\s+you\s+help\s+me\s+with|"
+    r"how\s+can\s+you\s+help(?:\s+me)?|what\s+are\s+you\s+for)"
+    r"[?!.\s]*$",
+    re.IGNORECASE,
+)
+OFF_TOPIC_PATTERNS = [
+    r"\b(?:recipe|recipes|cook(?:ing)?|bake|baking|ingredients|dinner|lunch|"
+    r"breakfast|celebrity|gossip|dating|tell\s+me\s+a\s+joke|"
+    r"how\s+was\s+your\s+day|how\s+are\s+you|i(?:'m| am)\s+bored|"
+    r"what\s+should\s+i\s+(?:eat|wear|watch))\b",
+]
+EXPLICIT_RECIPE_REQUEST_PATTERN = re.compile(
+    r"\b(?:give|make|write|share|need|want)\s+(?:me\s+)?(?:a\s+)?recipes?\b|"
+    r"\bhow\s+to\s+(?:cook|bake)\b",
+    re.IGNORECASE,
+)
+ACADEMIC_SCOPE_PATTERN = re.compile(
+    r"\b(?:academic|research|scientific|science|scholarly|literature|"
+    r"study|studies|paper|papers|publication|publications|peer.reviewed|"
+    r"journal|evidence|experiment|experimental|hypothesis|methodology|"
+    r"method|methods|findings|results|clinical|trial|trials|biomedical|"
+    r"medical|healthcare|medicine|biology|biological|biotechnology|"
+    r"agriculture|engineering|physics|chemistry|mathematics|statistics|"
+    r"environment|environmental|climate|psychology|sociology|humanities|"
+    r"history|linguistics|economics|political\s+science|education|"
+    r"computer\s+science|programming|software|algorithm|algorithms|"
+    r"natural\s+language\s+processing|nlp|computer\s+vision|robotics|"
+    r"cybersecurity|cryptography|database|distributed\s+systems|"
+    r"artificial\s+intelligence|machine\s+learning|deep\s+learning|"
+    r"neural\s+network|transformer|attention|backpropagation|"
+    r"gradient\s+descent|fourier|regression|classification|"
+    r"reinforcement\s+learning|quantum|photosynthesis|data\s+analysis|"
+    r"statistical|cancer|vaccine|disease|diagnosis|treatment|"
+    r"drug|protein|gene|genome|cell|ecosystem|renewable\s+energy|"
+    r"social\s+science|capitalism|inequality|policy|llm|ai)\b",
+    re.IGNORECASE,
+)
+DOCUMENT_FOLLOWUP_PATTERN = re.compile(
+    r"\b(?:this|that|it|the\s+(?:paper|document|pdf|study)|"
+    r"first|second|third|above|uploaded)\b",
+    re.IGNORECASE,
+)
+DOCUMENT_QUESTION_PATTERN = re.compile(
+    r"^\s*(?:what|who|when|where|why|how|explain|summari[sz]e|compare|"
+    r"describe|define|list|identify|tell\s+me|give\s+me)\b",
+    re.IGNORECASE,
+)
+SEARCH_QUERY_STOPWORDS = {
+    "a", "about", "after", "all", "an", "and", "are", "as", "at", "be",
+    "best", "between", "can", "could", "describe", "does", "explain", "find",
+    "for", "from", "give", "how", "in", "is", "it", "latest", "me",
+    "more", "most", "my", "of", "on", "or", "paper", "papers", "please",
+    "published", "recent", "research", "show", "some", "study", "studies",
+    "tell", "the", "to", "top", "what", "when", "where", "which", "who",
+    "why", "with", "would", "you",
+}
+
 
 class ChatResearcherService:
     def __init__(
         self,
         aggregator: Optional[AcademicAggregator] = None,
         ai_service: Optional[GeminiResearcherService] = None,
-        doc_store: Optional[DocumentStore] = None,
+        supabase_repo: Optional[SupabaseRepository] = None,
     ):
         self.aggregator = aggregator or AcademicAggregator()
         self.ai_service = ai_service or GeminiResearcherService()
-        self.doc_store = doc_store or default_doc_store
+        self.supabase_repo = supabase_repo or default_supabase_store
+
+    @staticmethod
+    def _is_off_topic_or_gibberish(message: str) -> bool:
+        text = message.strip()
+        is_explicitly_off_topic = any(
+            re.search(pattern, text, re.IGNORECASE) for pattern in OFF_TOPIC_PATTERNS
+        )
+        if is_explicitly_off_topic and (
+            EXPLICIT_RECIPE_REQUEST_PATTERN.search(text)
+            or not ACADEMIC_SCOPE_PATTERN.search(text)
+        ):
+            return True
+
+        words = re.findall(r"[a-z]+", text.lower())
+        if not words:
+            return True
+        if re.search(r"(.)\1{4,}", text.lower()):
+            return True
+        if re.search(r"(?:asdf|qwer|zxcv|hjkl|poiuy|lkjh|mnbv)", text.lower()):
+            return True
+        long_words = [word for word in words if len(word) >= 5]
+        if long_words and sum(not re.search(r"[aeiou]", word) for word in long_words) >= max(
+            1, (len(long_words) + 1) // 2
+        ):
+            return True
+        return False
+
+    @staticmethod
+    def _distill_search_query(query: str) -> str:
+        """Removes conversational framing and generic search words before retrieval."""
+        distilled = re.sub(r"\b(?:can|could)\s+you\s+", "", query, flags=re.IGNORECASE)
+        distilled = re.sub(
+            r"\b(?:please|tell\s+me\s+about|what\s+is\s+the\s+best|"
+            r"what\s+are\s+the\s+best|what\s+is|what\s+are|"
+            r"give\s+me|show\s+me|find\s+me|search\s+for|"
+            r"papers?\s+(?:on|about)|studies?\s+(?:on|about)|"
+            r"research\s+(?:on|about)|literature\s+(?:on|about))\b",
+            " ",
+            distilled,
+            flags=re.IGNORECASE,
+        )
+        tokens = re.findall(r"[A-Za-z0-9]+(?:[-'][A-Za-z0-9]+)*", distilled)
+        clean_tokens = [
+            token for token in tokens if token.lower() not in SEARCH_QUERY_STOPWORDS
+        ]
+        return " ".join(clean_tokens).strip() or query.strip()
+
+    @staticmethod
+    def _filter_relevant_papers(
+        papers: List[NormalizedPaper], query: str
+    ) -> List[NormalizedPaper]:
+        terms = [
+            term.lower()
+            for term in re.findall(r"[A-Za-z0-9]+", query)
+            if len(term) > 1 and term.lower() not in SEARCH_QUERY_STOPWORDS
+        ]
+        if not terms:
+            return []
+
+        relevant: List[NormalizedPaper] = []
+        for paper in papers:
+            title = paper.title.lower()
+            abstract = (paper.abstract or "").lower()
+            authors = " ".join(author.name for author in paper.authors).lower()
+            title_matches = sum(
+                bool(re.search(rf"\b{re.escape(term)}s?\b", title)) for term in terms
+            )
+            combined = f"{title} {abstract} {authors}"
+            matched_terms = sum(
+                bool(re.search(rf"\b{re.escape(term)}s?\b", combined))
+                for term in terms
+            )
+            minimum_title_matches = 1 if len(terms) <= 2 else 2
+            if (
+                title_matches >= minimum_title_matches
+                or matched_terms / len(terms) >= 0.25
+            ):
+                relevant.append(paper)
+        return relevant
+
+    @staticmethod
+    def _scope_response_kind(
+        message: str,
+        history: List[Dict[str, str]],
+        has_document_context: bool,
+    ) -> Optional[str]:
+        if GREETING_PATTERN.fullmatch(message) or CAPABILITY_PATTERN.fullmatch(message):
+            return "capability"
+        if ChatResearcherService._is_off_topic_or_gibberish(message):
+            return "boundary"
+
+        history_text = " ".join(
+            turn.get("content", "") for turn in history[-6:] if turn.get("content")
+        )
+        if ACADEMIC_SCOPE_PATTERN.search(message) or ACADEMIC_SCOPE_PATTERN.search(history_text):
+            return None
+        if has_document_context and (
+            DOCUMENT_FOLLOWUP_PATTERN.search(message)
+            or DOCUMENT_QUESTION_PATTERN.search(message)
+        ):
+            return None
+        return "boundary"
 
     def parse_intent_and_filters(self, prompt: str) -> Dict[str, Any]:
         """
@@ -189,7 +363,7 @@ class ChatResearcherService:
         if filters["author"] and filters["author"].lower() not in search_query.lower():
             search_query = f"{search_query} {filters['author']}"
 
-        filters["clean_query"] = search_query
+        filters["clean_query"] = self._distill_search_query(search_query)
         return filters
 
     def should_retrieve_literature(
@@ -271,26 +445,74 @@ class ChatResearcherService:
         history: Optional[List[Dict[str, str]]] = None,
         workspace_id: Optional[str] = None,
         workspace_title: Optional[str] = None,
+        current_user: Optional[AuthenticatedUser] = None,
+        project_id: Optional[str] = None,
+        status_callback: Optional[Callable[[str], Awaitable[None]]] = None,
+        token_callback: Optional[Callable[[str], Awaitable[None]]] = None,
     ) -> ChatResponse:
         """
         Coordinates research inquiry:
-        1. If document_id is explicitly selected, retrieves relevant PDF chunks and grounds Gemini in them.
+        1. If document_id is explicitly selected, retrieves relevant PDF chunks and grounds Gemini in them
+           through the authenticated Supabase repository.
         2. Otherwise, checks whether scholarly retrieval is warranted; if so, fetches deduplicated papers via AcademicAggregator.
         3. Generates the final academic answer via GeminiResearcherService.
         """
         clean_history = history or []
+        scope_result = self._scope_response_kind(
+            message,
+            clean_history,
+            bool(
+                (document_id and document_id.strip())
+                or (project_id and project_id.strip())
+            ),
+        )
+        if scope_result == "capability":
+            return ChatResponse(
+                reply=(
+                    "ResearchMind AI helps with academic research questions, scientific "
+                    "literature, and uploaded research PDFs across its supported domains. "
+                    "Ask a research question or select/upload a PDF and ask about its contents."
+                ),
+                retrieval_mode="general_knowledge",
+            )
+        if scope_result == "boundary":
+            return ChatResponse(
+                reply=(
+                    "ResearchMind AI only handles academic research, scientific literature, "
+                    "and uploaded research documents across its supported domains, so I "
+                    "can’t help with unrelated requests. Please ask a research question."
+                ),
+                retrieval_mode="general_knowledge",
+            )
 
         # --- Branch 1: Selected Uploaded PDF Document ---
         if document_id and document_id.strip():
-            doc_ctx = self.doc_store.get_relevant_context(
-                doc_id=document_id.strip(),
-                query=message,
-                top_k=5,
-                max_total_chars=6000,
-            )
+            if current_user is None:
+                raise HTTPException(
+                    status_code=401,
+                    detail="Authentication is required to access uploaded documents.",
+                )
+            if status_callback:
+                await status_callback("Searching uploaded PDFs...")
+            target_doc_id = document_id.strip()
+            try:
+                doc_ctx = await asyncio.to_thread(
+                    self.supabase_repo.get_relevant_context,
+                    current_user,
+                    target_doc_id,
+                    message,
+                    5,
+                    6000,
+                )
+            except HTTPException as exc:
+                if exc.status_code == 404:
+                    raise DocumentNotFoundError(
+                        f"Uploaded document '{target_doc_id}' was not found."
+                    ) from exc
+                raise
             if not doc_ctx:
                 raise DocumentNotFoundError(
-                    f"Uploaded document '{document_id}' was not found."
+                    f"Uploaded document '{target_doc_id}' was not found."
                 )
 
             target_doc = doc_ctx["document"]
@@ -358,7 +580,9 @@ class ChatResearcherService:
                 retrieval_mode="pdf_document",
                 filters_detected=filters_detected,
             )
-            synthesis = await self.ai_service.generate_research_response(ai_ctx)
+            if status_callback:
+                await status_callback("Synthesizing response...")
+            synthesis = await self._generate_response(ai_ctx, token_callback)
 
             return ChatResponse(
                 reply=synthesis.reply,
@@ -370,6 +594,91 @@ class ChatResearcherService:
                 is_suggestion=synthesis.is_suggestion,
                 retrieval_mode="pdf_document",
                 model_used=synthesis.model_used,
+                finish_reason=synthesis.finish_reason,
+                is_complete=synthesis.is_complete,
+                continuation_count=synthesis.continuation_count,
+                filters_detected=filters_detected,
+            )
+
+        # --- Branch 2: All uploaded PDFs in an authenticated project ---
+        if project_id and project_id.strip():
+            if current_user is None:
+                raise ProjectNotFoundError("Project retrieval requires an authenticated user.")
+            if status_callback:
+                await status_callback("Searching uploaded PDFs...")
+            target_project_id = project_id.strip()
+            try:
+                project_ctx = await asyncio.to_thread(
+                    self.supabase_repo.get_project_relevant_context,
+                    current_user,
+                    target_project_id,
+                    message,
+                    5,
+                    6000,
+                )
+            except HTTPException as exc:
+                if exc.status_code == 404:
+                    raise ProjectNotFoundError(
+                        f"Project '{target_project_id}' was not found."
+                    ) from exc
+                raise
+
+            chunks = project_ctx["chunks"]
+            citations = [
+                ChatCitation(
+                    id=c["id"],
+                    source_title=c["source_title"],
+                    page_number=c.get("page_number"),
+                    section_name=c.get("section_name"),
+                    exact_quote=c.get("exact_quote"),
+                    verification_status=c.get("verification_status", "verified_chunk"),
+                )
+                for c in project_ctx["citations"]
+            ]
+            sources = [
+                {
+                    "type": "uploaded_pdf",
+                    "document_id": c.get("paper_id"),
+                    "document_title": c.get("paper_title"),
+                    "page_number": c.get("page_number"),
+                    "section": c.get("section_name"),
+                    "excerpt": c.get("exact_quote"),
+                }
+                for c in project_ctx["citations"]
+            ]
+            project_title = project_ctx["project_title"]
+            filters_detected = {
+                "project_document_mode": True,
+                "project_id": target_project_id,
+                "project_title": project_title,
+                "pages_referenced": project_ctx["pages_referenced"],
+            }
+            ai_ctx = ResearchContext(
+                question=message,
+                domain=project_ctx.get("domain") or domain,
+                history=clean_history,
+                document_chunks=chunks,
+                project_title=project_title,
+                workspace_id=target_project_id,
+                workspace_title=project_title,
+                retrieval_mode="project_documents",
+                filters_detected=filters_detected,
+            )
+            if status_callback:
+                await status_callback("Synthesizing response...")
+            synthesis = await self._generate_response(ai_ctx, token_callback)
+            return ChatResponse(
+                reply=synthesis.reply,
+                citations=citations,
+                sources=sources,
+                followups=synthesis.followups,
+                has_medical_content=synthesis.has_medical_content,
+                is_suggestion=synthesis.is_suggestion,
+                retrieval_mode="project_documents",
+                model_used=synthesis.model_used,
+                finish_reason=synthesis.finish_reason,
+                is_complete=synthesis.is_complete,
+                continuation_count=synthesis.continuation_count,
                 filters_detected=filters_detected,
             )
 
@@ -383,6 +692,8 @@ class ChatResearcherService:
         retrieval_mode = "general_knowledge"
 
         if needs_retrieval:
+            if status_callback:
+                await status_callback("Searching academic databases...")
             clean_query = filters["clean_query"]
             search_res = await self.aggregator.search(
                 query=clean_query,
@@ -392,7 +703,9 @@ class ChatResearcherService:
                 limit=5,
                 sort_by="relevance",
             )
-            papers = search_res.results[:5]
+            papers = self._filter_relevant_papers(
+                search_res.results, clean_query
+            )[:5]
             sources_contacted = search_res.sources_contacted
             source_errors = search_res.source_errors
 
@@ -406,7 +719,9 @@ class ChatResearcherService:
                     limit=5,
                     sort_by="relevance",
                 )
-                papers = fallback_res.results[:5]
+                papers = self._filter_relevant_papers(
+                    fallback_res.results, clean_query
+                )[:5]
                 if not sources_contacted:
                     sources_contacted = fallback_res.sources_contacted
 
@@ -428,7 +743,9 @@ class ChatResearcherService:
             sources_contacted=sources_contacted,
             source_errors=source_errors,
         )
-        synthesis = await self.ai_service.generate_research_response(ai_ctx)
+        if status_callback:
+            await status_callback("Synthesizing response...")
+        synthesis = await self._generate_response(ai_ctx, token_callback)
 
         return ChatResponse(
             reply=synthesis.reply,
@@ -440,5 +757,19 @@ class ChatResearcherService:
             is_suggestion=synthesis.is_suggestion,
             retrieval_mode=retrieval_mode,
             model_used=synthesis.model_used,
+            finish_reason=synthesis.finish_reason,
+            is_complete=synthesis.is_complete,
+            continuation_count=synthesis.continuation_count,
             filters_detected=filters,
         )
+
+    async def _generate_response(
+        self,
+        context: ResearchContext,
+        token_callback: Optional[Callable[[str], Awaitable[None]]],
+    ) -> GeminiSynthesisResult:
+        if token_callback:
+            return await self.ai_service.generate_research_response(
+                context, token_callback=token_callback
+            )
+        return await self.ai_service.generate_research_response(context)

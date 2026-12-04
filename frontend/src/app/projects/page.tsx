@@ -19,11 +19,19 @@ import {
   Check,
   ChevronRight,
   ArrowLeft,
+  Trash2,
+  AlertCircle,
 } from 'lucide-react';
-import { MOCK_PROJECTS, MOCK_UPLOADED_DOCS, MOCK_PAPERS } from '@/lib/mock-data';
 import { ProjectWorkspace, ResearchDomain, UploadedDoc, Paper } from '@/lib/types';
 import { DOMAIN_LIST } from '@/lib/domains';
-import { listDocuments } from '@/lib/api';
+import {
+  createProjectApi,
+  deleteProjectApi,
+  listDocuments,
+  listLibraryPapersApi,
+  listProjectsApi,
+  updateProjectApi,
+} from '@/lib/api';
 import { DomainBadge } from '@/components/academic/DomainBadge';
 import { DocumentSummaryModal } from '@/components/academic/DocumentSummaryModal';
 import { PaperDetailModal } from '@/components/academic/PaperDetailModal';
@@ -36,13 +44,16 @@ function ProjectsContent() {
   const router = useRouter();
   const searchParams = useSearchParams();
 
-  const [projects, setProjects] = useState<ProjectWorkspace[]>(MOCK_PROJECTS);
-  const [documents, setDocuments] = useState<UploadedDoc[]>(MOCK_UPLOADED_DOCS);
-  const [papers] = useState<Paper[]>(MOCK_PAPERS);
+  const [projects, setProjects] = useState<ProjectWorkspace[]>([]);
+  const [documents, setDocuments] = useState<UploadedDoc[]>([]);
+  const [papers, setPapers] = useState<Paper[]>([]);
+  const [isLoading, setIsLoading] = useState(true);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [selectedFilter, setSelectedFilter] = useState<string>('all');
   const [activeWorkspaceId, setActiveWorkspaceId] = useState<string | null>(null);
 
   const [isModalOpen, setIsModalOpen] = useState(false);
+  const [isSavingProject, setIsSavingProject] = useState(false);
   const [selectedDocForSummary, setSelectedDocForSummary] = useState<UploadedDoc | null>(null);
   const [isSummaryOpen, setIsSummaryOpen] = useState(false);
   const [selectedPaperForModal, setSelectedPaperForModal] = useState<Paper | null>(null);
@@ -60,47 +71,91 @@ function ProjectsContent() {
   }, [searchParams]);
 
   useEffect(() => {
-    async function fetchBackendDocs() {
+    let cancelled = false;
+    async function fetchData() {
+      setIsLoading(true);
+      setErrorMsg(null);
       try {
-        const docs = await listDocuments();
-        if (docs.length > 0) {
-          setDocuments(docs);
+        const [projList, docsList, libList] = await Promise.all([
+          listProjectsApi(),
+          listDocuments(),
+          listLibraryPapersApi(),
+        ]);
+        if (cancelled) return;
+        setProjects(projList);
+        setDocuments(docsList);
+        setPapers(libList);
+      } catch (err) {
+        if (!cancelled) {
+          setErrorMsg(
+            err instanceof Error ? err.message : 'Unable to load research workspaces.'
+          );
         }
-      } catch {
-        // Fallback to mock data
+      } finally {
+        if (!cancelled) setIsLoading(false);
       }
     }
-    fetchBackendDocs();
+    fetchData();
+    return () => {
+      cancelled = true;
+    };
   }, []);
 
-  const handleCreateProject = (e: React.FormEvent) => {
+  const handleCreateProject = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!newTitle.trim()) return;
-
-    const newProject: ProjectWorkspace = {
-      id: `ws-${Date.now()}`,
-      title: newTitle,
-      description: newDesc || 'Active multidisciplinary research project workspace.',
-      domain: newDomain,
-      is_private: isPrivate,
-      paper_count: 0,
-      citation_count: 0,
-      created_at: new Date().toISOString(),
-      updated_at: new Date().toISOString(),
-      tags: ['New Workspace'],
-    };
-
-    setProjects([newProject, ...projects]);
-    setNewTitle('');
-    setNewDesc('');
-    setIsModalOpen(false);
+    if (!newTitle.trim() || isSavingProject) return;
+    setIsSavingProject(true);
+    setErrorMsg(null);
+    try {
+      const created = await createProjectApi({
+        title: newTitle.trim(),
+        description: newDesc.trim() || 'Active multidisciplinary research project workspace.',
+        domain: newDomain,
+        is_private: isPrivate,
+      });
+      setProjects((prev) => [created, ...prev]);
+      setNewTitle('');
+      setNewDesc('');
+      setIsModalOpen(false);
+    } catch (err) {
+      setErrorMsg(
+        err instanceof Error ? err.message : 'Unable to create workspace.'
+      );
+    } finally {
+      setIsSavingProject(false);
+    }
   };
 
-  const handleTogglePrivacy = (id: string, e: React.MouseEvent) => {
+  const handleTogglePrivacy = async (id: string, e: React.MouseEvent) => {
     e.stopPropagation();
-    setProjects(
-      projects.map((p) => (p.id === id ? { ...p, is_private: !p.is_private } : p))
-    );
+    const target = projects.find((p) => p.id === id);
+    if (!target) return;
+    const nextPrivacy = !target.is_private;
+    try {
+      const updated = await updateProjectApi(id, { is_private: nextPrivacy });
+      setProjects((prev) =>
+        prev.map((p) => (p.id === id ? { ...p, is_private: updated.is_private } : p))
+      );
+    } catch (err) {
+      setErrorMsg(
+        err instanceof Error ? err.message : 'Unable to update workspace privacy.'
+      );
+    }
+  };
+
+  const handleDeleteProject = async (id: string, e: React.MouseEvent) => {
+    e.stopPropagation();
+    try {
+      await deleteProjectApi(id);
+      setProjects((prev) => prev.filter((p) => p.id !== id));
+      if (activeWorkspaceId === id) {
+        setActiveWorkspaceId(null);
+      }
+    } catch (err) {
+      setErrorMsg(
+        err instanceof Error ? err.message : 'Unable to delete workspace.'
+      );
+    }
   };
 
   const handleCopyShareLink = (project: ProjectWorkspace, e: React.MouseEvent) => {
@@ -179,8 +234,20 @@ function ProjectsContent() {
         </div>
       </div>
 
+      {/* Error Notice */}
+      {errorMsg && (
+        <div className="p-3.5 rounded-xl border border-status-errorBorder bg-status-errorBg text-xs text-status-error flex items-center gap-2">
+          <AlertCircle className="w-4 h-4 shrink-0" />
+          <span>{errorMsg}</span>
+        </div>
+      )}
+
       {/* WORKSPACE DETAIL VIEW */}
-      {activeWorkspace ? (
+      {isLoading ? (
+        <Card className="p-8 text-center text-xs text-ink-secondary">
+          Loading your persisted research workspaces...
+        </Card>
+      ) : activeWorkspace ? (
         <div className="space-y-6">
           <Card className="p-6">
             <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
@@ -519,9 +586,20 @@ function ProjectsContent() {
                     <span className="text-[11px] font-medium text-ink-secondary">
                       {wsDocs.length} PDFs · {wsPapers.length} papers
                     </span>
-                    <span className="text-xs font-medium text-accent flex items-center gap-0.5">
-                      Open Workspace <ChevronRight className="w-3.5 h-3.5" />
-                    </span>
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={(e) => handleDeleteProject(project.id, e)}
+                        className="p-1 rounded text-ink-muted hover:text-status-error hover:bg-status-errorBg transition-colors"
+                        title="Delete workspace"
+                        aria-label={`Delete workspace ${project.title}`}
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                      <span className="text-xs font-medium text-accent flex items-center gap-0.5">
+                        Open Workspace <ChevronRight className="w-3.5 h-3.5" />
+                      </span>
+                    </div>
                   </div>
                 </Card>
               );

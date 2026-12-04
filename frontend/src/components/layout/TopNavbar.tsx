@@ -24,9 +24,12 @@ import {
   Bookmark,
   Home,
   CheckCircle2,
+  LogOut,
 } from 'lucide-react';
-import { CURRENT_USER } from '@/lib/mock-data';
 import { RESEARCH_DOMAINS } from '@/lib/domains';
+import { getUserInitials } from '@/lib/user-profile';
+import { sanitizeExternalUrl } from '@/lib/url-safety';
+import { useAuthProfile } from '@/components/auth/AuthProfileProvider';
 import { cn } from '@/lib/utils';
 
 interface ResourceItem {
@@ -102,14 +105,25 @@ export const TopNavbar: React.FC = () => {
 
   const navContainerRef = useRef<HTMLDivElement>(null);
   const searchInputRef = useRef<HTMLInputElement>(null);
+  const { user, profile: authProfile, signOut } = useAuthProfile();
+  const isAuthPage = pathname === '/login' || pathname === '/register';
 
-  const userInitials = CURRENT_USER.full_name
-    .split(' ')
-    .filter(Boolean)
-    .map((n) => n[0])
-    .slice(0, 2)
-    .join('');
-  const userDomain = RESEARCH_DOMAINS[CURRENT_USER.primary_domain];
+  const profile = authProfile || {
+    id: '',
+    full_name: 'Researcher',
+    username: '',
+    email: user?.email || '',
+    institution: '',
+    primary_domain: 'computer_science_ai' as const,
+    role: 'Researcher',
+    avatar_url: null,
+  };
+
+  const displayName = profile.full_name.trim() || 'Researcher';
+  const userInitials = getUserInitials(profile.full_name);
+  const safeAvatarUrl = sanitizeExternalUrl(profile.avatar_url, { allowHttp: false });
+  const userDomain =
+    RESEARCH_DOMAINS[profile.primary_domain] || RESEARCH_DOMAINS.computer_science_ai;
 
   const closeAllMenus = () => {
     setResourcesOpen(false);
@@ -170,6 +184,48 @@ export const TopNavbar: React.FC = () => {
   };
 
   const isResourcesActive = pathname?.startsWith('/upload') || pathname?.startsWith('/chat');
+
+  if (isAuthPage || !user) {
+    return (
+      <header className="sticky top-0 z-40 w-full bg-surface/95 backdrop-blur-sm border-b border-border">
+        <div className="max-w-7xl mx-auto px-4 sm:px-6 h-14 flex items-center justify-between gap-4">
+          <Link href="/login" className="flex items-center gap-2.5">
+            <div className="w-8 h-8 rounded-lg bg-accent text-white flex items-center justify-center shadow-subtle shrink-0">
+              <BookOpen className="w-4 h-4" />
+            </div>
+            <div className="flex items-center gap-1.5">
+              <span className="font-semibold text-sm text-ink-primary tracking-tight">
+                ResearchMind
+              </span>
+              <span className="text-[10px] font-semibold uppercase tracking-wider px-1.5 py-0.5 rounded bg-accent-soft text-accent border border-accent-border">
+                AI
+              </span>
+            </div>
+          </Link>
+
+          <div className="flex items-center gap-2 text-xs">
+            <Link
+              href="/login"
+              className={cn(
+                'px-3 py-1.5 rounded-lg font-medium transition-colors',
+                pathname === '/login'
+                  ? 'bg-surface-muted text-ink-primary'
+                  : 'text-ink-secondary hover:text-ink-primary hover:bg-surface-subtle'
+              )}
+            >
+              Sign In
+            </Link>
+            <Link
+              href="/register"
+              className="px-3 py-1.5 rounded-lg font-medium bg-accent text-white hover:bg-accent-hover transition-colors"
+            >
+              Register
+            </Link>
+          </div>
+        </div>
+      </header>
+    );
+  }
 
   return (
     <header
@@ -454,9 +510,17 @@ export const TopNavbar: React.FC = () => {
               aria-expanded={profileOpen}
               className="flex items-center gap-2 pl-1 pr-2 py-1 rounded-lg hover:bg-surface-muted transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40"
             >
-              <div className="w-7 h-7 rounded-full bg-accent-soft border border-accent-border text-accent flex items-center justify-center text-[11px] font-semibold">
-                {userInitials}
-              </div>
+              {safeAvatarUrl ? (
+                <img
+                  src={safeAvatarUrl}
+                  alt={displayName}
+                  className="w-7 h-7 rounded-full object-cover border border-border"
+                />
+              ) : (
+                <div className="w-7 h-7 rounded-full bg-accent-soft border border-accent-border text-accent flex items-center justify-center text-[11px] font-semibold">
+                  {userInitials}
+                </div>
+              )}
               <ChevronDown className="w-3.5 h-3.5 text-ink-muted hidden sm:block" />
             </button>
 
@@ -468,10 +532,15 @@ export const TopNavbar: React.FC = () => {
               >
                 <div className="px-2.5 py-2 border-b border-border mb-1">
                   <p className="text-xs font-semibold text-ink-primary truncate">
-                    {CURRENT_USER.full_name}
+                    {displayName}
                   </p>
+                  {profile.username && (
+                    <p className="text-[11px] text-accent font-mono truncate">
+                      @{profile.username}
+                    </p>
+                  )}
                   <p className="text-[11px] text-ink-secondary truncate">
-                    {CURRENT_USER.role}
+                    {profile.role}
                   </p>
                   <p className="text-[10px] text-ink-muted mt-0.5 truncate">
                     {userDomain.label}
@@ -506,6 +575,19 @@ export const TopNavbar: React.FC = () => {
                   <Settings className="w-3.5 h-3.5 text-ink-secondary" />
                   <span>Settings &amp; Governance</span>
                 </Link>
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={async () => {
+                    setProfileOpen(false);
+                    await signOut();
+                    router.replace('/login');
+                  }}
+                  className="w-full flex items-center gap-2 px-2.5 py-1.5 rounded-lg text-xs text-ink-primary hover:bg-surface-subtle transition-colors"
+                >
+                  <LogOut className="w-3.5 h-3.5 text-ink-secondary" />
+                  <span>Logout</span>
+                </button>
               </div>
             )}
           </div>
