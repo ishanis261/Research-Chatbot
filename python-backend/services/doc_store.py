@@ -8,6 +8,8 @@ Enables grounded Q&A by looking directly at the PDF content.
 import os
 import json
 import re
+import tempfile
+from threading import Lock
 from typing import List, Dict, Any, Optional
 from datetime import datetime
 
@@ -198,6 +200,7 @@ def _get_seed_documents() -> List[Dict[str, Any]]:
 
 class DocumentStore:
     def __init__(self):
+        self._lock = Lock()
         self._ensure_storage_dir()
         self.documents: Dict[str, Dict[str, Any]] = {}
         self._load()
@@ -248,8 +251,16 @@ class DocumentStore:
     def _save(self):
         try:
             self._ensure_storage_dir()
-            with open(DOCS_FILE, "w", encoding="utf-8") as f:
-                json.dump(list(self.documents.values()), f, indent=2, ensure_ascii=False)
+            folder = os.path.dirname(os.path.abspath(DOCS_FILE))
+            fd, tmp_path = tempfile.mkstemp(prefix=".uploaded_docs_", suffix=".tmp", dir=folder)
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as f:
+                    json.dump(list(self.documents.values()), f, indent=2, ensure_ascii=False)
+                os.replace(tmp_path, DOCS_FILE)
+            except Exception:
+                if os.path.exists(tmp_path):
+                    os.remove(tmp_path)
+                raise
         except Exception as e:
             print(f"Warning: Failed to persist documents to disk: {e}")
 
@@ -288,22 +299,24 @@ class DocumentStore:
         return None
 
     def save(self, doc_data: Dict[str, Any]) -> Dict[str, Any]:
-        doc_id = doc_data.get("id") or f"doc-{int(datetime.now().timestamp()*1000)}"
-        doc_data["id"] = doc_id
-        doc_data["upload_timestamp"] = doc_data.get("upload_timestamp") or datetime.utcnow().isoformat() + "Z"
-        doc_data["status"] = doc_data.get("status") or "indexed"
-        doc_data["is_private"] = doc_data.get("is_private", True)
-        normalized = self._normalize_doc(doc_data)
-        self.documents[doc_id] = normalized
-        self._save()
-        return normalized
+        with self._lock:
+            doc_id = doc_data.get("id") or f"doc-{int(datetime.now().timestamp()*1000)}"
+            doc_data["id"] = doc_id
+            doc_data["upload_timestamp"] = doc_data.get("upload_timestamp") or datetime.utcnow().isoformat() + "Z"
+            doc_data["status"] = doc_data.get("status") or "indexed"
+            doc_data["is_private"] = doc_data.get("is_private", True)
+            normalized = self._normalize_doc(doc_data)
+            self.documents[doc_id] = normalized
+            self._save()
+            return normalized
 
     def delete(self, doc_id: str) -> bool:
-        if doc_id in self.documents:
-            del self.documents[doc_id]
-            self._save()
-            return True
-        return False
+        with self._lock:
+            if doc_id in self.documents:
+                del self.documents[doc_id]
+                self._save()
+                return True
+            return False
 
     def query_chunks(
         self,

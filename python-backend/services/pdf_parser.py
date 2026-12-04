@@ -8,6 +8,7 @@ and intelligent AI questions about the uploaded PDF.
 """
 
 import fitz  # PyMuPDF
+import os
 import re
 from typing import List, Dict, Any, Optional
 
@@ -33,51 +34,63 @@ class AcademicPDFParser:
         Parses an academic PDF into structured sections, metadata,
         traceable chunks, executive summaries, and suggested questions.
         """
+        try:
+            max_pages = max(1, int(os.getenv("MAX_PDF_PAGES", "200")))
+        except ValueError:
+            max_pages = 200
+
         doc = fitz.open(stream=pdf_bytes, filetype="pdf")
-        total_pages = len(doc)
-        
-        # Extract native PDF metadata
-        doc_metadata = doc.metadata or {}
-        raw_title = doc_metadata.get("title", "")
-        author_string = doc_metadata.get("author", "")
+        try:
+            total_pages = len(doc)
+            if total_pages == 0:
+                raise ValueError("PDF contains zero pages.")
+            if total_pages > max_pages:
+                raise ValueError(f"PDF exceeds maximum supported page count of {max_pages}.")
 
-        extracted_pages: List[Dict[str, Any]] = []
-        full_text_blocks: List[Dict[str, Any]] = []
-        section_first_pages: Dict[str, int] = {}
+            # Extract native PDF metadata
+            doc_metadata = doc.metadata or {}
+            raw_title = doc_metadata.get("title", "")
+            author_string = doc_metadata.get("author", "")
 
-        current_section = "front_matter"
+            extracted_pages: List[Dict[str, Any]] = []
+            full_text_blocks: List[Dict[str, Any]] = []
+            section_first_pages: Dict[str, int] = {}
 
-        for page_num in range(total_pages):
-            page = doc[page_num]
-            # Use sort=True for natural two-column reading flow
-            text_blocks = page.get_text("blocks", sort=True)
-            
-            page_text = []
-            for block in text_blocks:
-                # block format: (x0, y0, x1, y1, text, block_no, block_type)
-                text = block[4].strip()
-                if not text:
-                    continue
+            current_section = "front_matter"
 
-                # Check if block is a section header
-                detected_sec = self._detect_section_header(text)
-                if detected_sec:
-                    current_section = detected_sec
-                    if current_section not in section_first_pages:
-                        section_first_pages[current_section] = page_num + 1
+            for page_num in range(total_pages):
+                page = doc[page_num]
+                # Use sort=True for natural two-column reading flow
+                text_blocks = page.get_text("blocks", sort=True)
 
-                full_text_blocks.append({
+                page_text = []
+                for block in text_blocks:
+                    # block format: (x0, y0, x1, y1, text, block_no, block_type)
+                    text = block[4].strip()
+                    if not text:
+                        continue
+
+                    # Check if block is a section header
+                    detected_sec = self._detect_section_header(text)
+                    if detected_sec:
+                        current_section = detected_sec
+                        if current_section not in section_first_pages:
+                            section_first_pages[current_section] = page_num + 1
+
+                    full_text_blocks.append({
+                        "page_number": page_num + 1,
+                        "section": current_section,
+                        "bbox": (block[0], block[1], block[2], block[3]),
+                        "text": text
+                    })
+                    page_text.append(text)
+
+                extracted_pages.append({
                     "page_number": page_num + 1,
-                    "section": current_section,
-                    "bbox": (block[0], block[1], block[2], block[3]),
-                    "text": text
+                    "text": "\n\n".join(page_text)
                 })
-                page_text.append(text)
-
-            extracted_pages.append({
-                "page_number": page_num + 1,
-                "text": "\n\n".join(page_text)
-            })
+        finally:
+            doc.close()
 
         # Infer title if metadata is empty (first high-confidence text block on page 1)
         inferred_title = raw_title
@@ -100,7 +113,6 @@ class AcademicPDFParser:
             total_pages=total_pages
         )
 
-        doc.close()
         return {
             "title": inferred_title or "Uploaded Academic Paper",
             "author": author_string or "Academic Researcher",

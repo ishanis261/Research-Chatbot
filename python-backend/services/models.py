@@ -78,11 +78,11 @@ class ChatCitation(BaseModel):
 
 class ChatRequest(BaseModel):
     message: str = Field(..., min_length=1, max_length=8000)
-    domain: Optional[str] = "computer_science_ai"
-    document_id: Optional[str] = None
-    workspace_id: Optional[str] = None
-    workspace_title: Optional[str] = None
-    history: Optional[List[Dict[str, str]]] = Field(default_factory=list)
+    domain: Optional[str] = Field("computer_science_ai", max_length=64)
+    document_id: Optional[str] = Field(None, max_length=128)
+    workspace_id: Optional[str] = Field(None, max_length=128)
+    workspace_title: Optional[str] = Field(None, max_length=200)
+    history: Optional[List[Dict[str, str]]] = Field(default_factory=list, max_length=50)
 
 
 class ChatResponse(BaseModel):

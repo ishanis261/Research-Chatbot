@@ -2,15 +2,15 @@
 
 import React, { useState } from 'react';
 import { Check, Copy, ExternalLink } from 'lucide-react';
+import { sanitizeExternalUrl } from '@/lib/utils';
 
 interface MarkdownRendererProps {
   content: string;
   invert?: boolean;
 }
 
-function isSafeHref(url: string): boolean {
-  const trimmed = url.trim().toLowerCase();
-  return trimmed.startsWith('https://') || trimmed.startsWith('http://') || trimmed.startsWith('/');
+function getSafeHref(url: string): string | null {
+  return sanitizeExternalUrl(url, { allowRelative: true });
 }
 
 function renderInline(text: string, invert = false): React.ReactNode[] {
@@ -25,13 +25,14 @@ function renderInline(text: string, invert = false): React.ReactNode[] {
     const linkMatch = part.match(/^\[([^\]]+)\]\(([^)]+)\)$/);
     if (linkMatch) {
       const [, label, href] = linkMatch;
-      if (isSafeHref(href)) {
+      const safeHref = getSafeHref(href);
+      if (safeHref) {
         return (
           <a
             key={idx}
-            href={href}
-            target={href.startsWith('/') ? undefined : '_blank'}
-            rel={href.startsWith('/') ? undefined : 'noopener noreferrer'}
+            href={safeHref}
+            target={safeHref.startsWith('/') ? undefined : '_blank'}
+            rel={safeHref.startsWith('/') ? undefined : 'noopener noreferrer'}
             className={`inline-flex items-center gap-0.5 underline underline-offset-2 font-medium ${
               invert
                 ? 'text-white hover:text-indigo-100'
@@ -39,18 +40,19 @@ function renderInline(text: string, invert = false): React.ReactNode[] {
             }`}
           >
             <span>{label}</span>
-            {!href.startsWith('/') && <ExternalLink className="w-2.5 h-2.5 inline" />}
+            {!safeHref.startsWith('/') && <ExternalLink className="w-2.5 h-2.5 inline" />}
           </a>
         );
       }
       return <React.Fragment key={idx}>{label}</React.Fragment>;
     }
 
-    if (/^https?:\/\/[^\s)<>]+$/.test(part) && isSafeHref(part)) {
+    const safeBareHref = /^https?:\/\/[^\s)<>]+$/.test(part) ? getSafeHref(part) : null;
+    if (safeBareHref) {
       return (
         <a
           key={idx}
-          href={part}
+          href={safeBareHref}
           target="_blank"
           rel="noopener noreferrer"
           className={`underline underline-offset-2 break-all ${

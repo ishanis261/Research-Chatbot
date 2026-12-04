@@ -326,7 +326,8 @@ class GeminiResearcherService:
             )
 
         sections.append("RESPONSE REQUIREMENTS:\n- " + "\n- ".join(task_notes))
-        sections.append(f"USER QUESTION:\n{context.question.strip()}")
+        safe_question = sanitize_untrusted_text(context.question, max_length=8000)
+        sections.append(f"USER QUESTION:\n{safe_question}")
 
         return "\n\n---\n\n".join(sections)
 

@@ -5,9 +5,10 @@ citation verification, multi-domain AI research endpoints, and Phase 2
 multi-source scholarly discovery engine.
 """
 
+import os
 from pathlib import Path
 from dotenv import load_dotenv
-from fastapi import FastAPI
+from fastapi import Depends, FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
 # Load backend .env first, then workspace root .env (without overriding real shell env vars)
@@ -16,6 +17,12 @@ load_dotenv(_backend_dir / ".env", override=False)
 load_dotenv(_backend_dir.parent / ".env", override=False)
 
 from routers import discovery, verify, pdf, research
+from services.security import (
+    RateLimitMiddleware,
+    SecurityHeadersMiddleware,
+    get_allowed_origins,
+    verify_api_access,
+)
 
 app = FastAPI(
     title="ResearchMind AI Core Engine",
@@ -23,22 +30,25 @@ app = FastAPI(
     version="2.0.0"
 )
 
-# Enable CORS for Next.js client
+# Security headers & rate limiting
+app.add_middleware(SecurityHeadersMiddleware)
+app.add_middleware(RateLimitMiddleware)
+
+# Enable CORS for explicitly trusted frontend origins
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["http://localhost:3000", "http://127.0.0.1:3000", "*"],
+    allow_origins=get_allowed_origins(),
     allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_methods=["GET", "POST", "DELETE", "OPTIONS"],
+    allow_headers=["Content-Type", "Authorization", "X-API-Key"],
 )
 
-# Mount Phase 1 routers (preserved)
-app.include_router(discovery.router)
-app.include_router(verify.router)
-app.include_router(pdf.router)
-
-# Mount Phase 2 Multi-Source Research Router
-app.include_router(research.router)
+# Mount Phase 1 & Phase 2 routers with centralized auth dependency
+_auth_deps = [Depends(verify_api_access)]
+app.include_router(discovery.router, dependencies=_auth_deps)
+app.include_router(verify.router, dependencies=_auth_deps)
+app.include_router(pdf.router, dependencies=_auth_deps)
+app.include_router(research.router, dependencies=_auth_deps)
 
 
 @app.get("/")
@@ -68,4 +78,7 @@ async def health_check():
 
 if __name__ == "__main__":
     import uvicorn
-    uvicorn.run("main:app", host="0.0.0.0", port=8000, reload=True)
+    host = os.getenv("HOST", "127.0.0.1")
+    port = int(os.getenv("PORT", "8000"))
+    reload_enabled = os.getenv("UVICORN_RELOAD", "false").strip().lower() in ("1", "true", "yes")
+    uvicorn.run("main:app", host=host, port=port, reload=reload_enabled)

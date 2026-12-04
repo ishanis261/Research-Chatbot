@@ -6,10 +6,12 @@ Provides authentic DOI validation, publisher verification, and citation counts.
 
 from typing import Dict, Any, Optional, List
 import httpx
+import re
 import urllib.parse
 from services.models import NormalizedPaper, Author
 
 CROSSREF_BASE_URL = "https://api.crossref.org"
+VALID_DOI_RE = re.compile(r"^10\.\d{4,9}/[^\s<>\"']+$")
 
 
 class CrossrefClient:
@@ -35,7 +37,7 @@ class CrossrefClient:
         or explicitly marks the DOI as invalid/unverified.
         """
         doi = self.clean_doi(raw_doi)
-        if not doi or "/" not in doi:
+        if not doi or not VALID_DOI_RE.match(doi) or ".." in doi:
             return {
                 "is_valid": False,
                 "doi": doi,
@@ -43,7 +45,7 @@ class CrossrefClient:
                 "verification_status": "unverified"
             }
 
-        url = f"{CROSSREF_BASE_URL}/works/{urllib.parse.quote(doi)}"
+        url = f"{CROSSREF_BASE_URL}/works/{urllib.parse.quote(doi, safe='/')}"
         try:
             async with httpx.AsyncClient(headers=self.headers, timeout=self.timeout) as client:
                 resp = await client.get(url)

@@ -88,6 +88,8 @@ async def get_paper_details(
     Retrieves full scholarly metadata for a specific paper.
     """
     clean_id = paper_id.strip()
+    if not clean_id or ".." in clean_id or any(c.isspace() for c in clean_id):
+        raise HTTPException(status_code=400, detail="Invalid paper identifier.")
     if clean_id.startswith("openalex:"):
         openalex_id = clean_id.replace("openalex:", "")
         paper = await aggregator.openalex.get_by_id(openalex_id)
