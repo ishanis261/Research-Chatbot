@@ -10,13 +10,17 @@ Enterprise-grade academic intelligence platform engineered for scholars and scie
 - Social Sciences & Humanities
 
 command backend 
+1st
 cd .\python-backend
+python -m uvicorn main:app --reload --port 8000
+2nd
+.\.venv\Scripts\Activate.ps1
+cd python-backend
 python -m uvicorn main:app --reload --port 8000
 
 frontend
-cd .\frontend
-npm run dev
----
+cd frontend
+npm run dev  
 
 ## Architecture Overview
 
