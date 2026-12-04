@@ -61,5 +61,18 @@ async def test_chat_pipeline():
     print("\nALL CHAT RESEARCHER TESTS PASSED!")
 
 
+def test_query_distillation_removes_conversational_filler():
+    service = ChatResearcherService(aggregator=AcademicAggregator())
+
+    intent = service.parse_intent_and_filters(
+        "Can you explain, please find me the best recent papers on "
+        "FlashAttention published from 2022 to 2024?"
+    )
+
+    assert intent["clean_query"].lower() == "flashattention"
+    assert intent["year_from"] == 2022
+    assert intent["year_to"] == 2024
+
+
 if __name__ == "__main__":
     asyncio.run(test_chat_pipeline())

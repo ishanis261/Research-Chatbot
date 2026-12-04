@@ -24,7 +24,7 @@ from services.gemini_researcher import (
     ResearchContext,
     sanitize_untrusted_text,
 )
-from services.models import Author, NormalizedPaper, SearchResponse
+from services.models import Author, ChatRequest, NormalizedPaper, SearchResponse
 
 
 class FakeGenerateResponse:
@@ -239,6 +239,103 @@ async def test_general_vs_research_retrieval_and_empty_results():
     assert "0 matching papers were returned" in fake_client.models_impl.calls[-1]["contents"]
 
     print("[PASS] General vs. research retrieval & empty retrieval handling")
+
+
+async def test_scope_guardrail_and_directly_relevant_literature():
+    irrelevant_paper = NormalizedPaper(
+        id="openalex:W99999",
+        title="A Review of Culinary Recipes for Home Cooking",
+        authors=[Author(name="Example Author")],
+        publication_year=2023,
+        journal="Journal of Cooking",
+        abstract="This paper reviews recipes and household meal preparation.",
+        has_abstract=True,
+        citation_count=1,
+        is_open_access=True,
+        source="OpenAlex",
+        domain="computer_science_ai",
+        is_peer_reviewed=True,
+        verification_status="verified_doi",
+    )
+    papers = _sample_papers() + [irrelevant_paper]
+    client = FakeGenAIClient(
+        lambda **_kw: FakeGenerateResponse(
+            "FlashAttention improves attention-kernel efficiency through IO-aware tiling."
+        )
+    )
+    aggregator = FakeAggregator(papers=papers)
+    service = ChatResearcherService(
+        aggregator=aggregator,
+        ai_service=GeminiResearcherService(api_key="AIzaTest", client=client),
+    )
+
+    capability = await service.handle_chat_message("What can you do?")
+    off_topic = await service.handle_chat_message(
+        "Can you give me a recipe for lasagna?"
+    )
+    gibberish = await service.handle_chat_message("xqzplm qwrtypsdf")
+    assert capability.reply.count(". ") == 1
+    assert "uploaded research PDFs" in capability.reply
+    assert "only handles academic research" in off_topic.reply
+    assert "only handles academic research" in gibberish.reply
+    assert aggregator.search_calls == []
+    assert client.models_impl.calls == []
+
+    response = await service.handle_chat_message(
+        "Can you explain, please find me the best recent papers on "
+        "FlashAttention published from 2022 to 2024?",
+        domain="computer_science_ai",
+    )
+    assert len(aggregator.search_calls) == 1
+    assert aggregator.search_calls[0]["query"].lower() == "flashattention"
+    assert [paper.id for paper in response.papers] == ["openalex:W12345"]
+    prompt = client.models_impl.calls[-1]["contents"]
+    assert "Answer the user's exact research question directly" in prompt
+    assert "when they directly address the exact question" in prompt
+    assert "FlashAttention-2: Faster Attention with Better Parallelism" in prompt
+    assert "A Review of Culinary Recipes" not in prompt
+    assert "FlashAttention improves attention-kernel efficiency" in response.reply
+
+
+async def test_out_of_scope_boundary_is_shared_by_chat_and_stream(monkeypatch):
+    from services.auth import AuthenticatedUser
+
+    aggregator = FakeAggregator(papers=_sample_papers())
+    service = ChatResearcherService(
+        aggregator=aggregator,
+        ai_service=GeminiResearcherService(
+            api_key="AIzaTest",
+            client=FakeGenAIClient(
+                lambda **_kw: FakeGenerateResponse("This response should not be used.")
+            ),
+        ),
+    )
+    user = AuthenticatedUser(
+        id="00000000-0000-0000-0000-000000000012",
+        email="scope-test@example.com",
+    )
+    monkeypatch.setattr(research_router, "chat_researcher", service)
+
+    response = await research_router.chat_research_assistant(
+        request=ChatRequest(message="Who is dating this celebrity?"),
+        user=user,
+        _=None,
+    )
+    assert "only handles academic research" in response.reply
+
+    stream_response = await research_router.stream_chat_research_assistant(
+        request=ChatRequest(message="Who is dating this celebrity?"),
+        user=user,
+        _=None,
+    )
+    stream_text = "".join(
+        chunk.decode() if isinstance(chunk, bytes) else chunk
+        for chunk in [part async for part in stream_response.body_iterator]
+    )
+    assert "event: done" in stream_text
+    assert "only handles academic research" in stream_text
+    assert "event: token" not in stream_text
+    assert aggregator.search_calls == []
 
 
 async def test_pdf_grounding_selected_doc_and_prompt_injection():

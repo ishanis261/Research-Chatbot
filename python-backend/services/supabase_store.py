@@ -84,6 +84,9 @@ def _score_chunks(
         "what", "is", "the", "are", "and", "in", "of", "to", "for", "a", "an",
         "this", "that", "how", "does", "do", "can", "you", "tell", "me", "about",
         "from", "with", "which", "on", "by", "as", "it", "be", "or", "was", "were",
+        "please", "explain", "describe", "show", "find", "give", "papers", "paper",
+        "studies", "study", "research", "published", "recent", "latest", "best",
+        "reported", "discuss", "summarize", "summarise",
     }
     filtered_terms = list(dict.fromkeys(w for w in query_words if w not in stopwords))
     requested_pages = {int(p) for p in re.findall(r"\b(?:page|p\.?)\s*(\d+)\b", q_lower)}
@@ -99,10 +102,12 @@ def _score_chunks(
         score = 0.0
         matched = 0
         for term in filtered_terms:
-            if term in content_lower:
+            if re.search(rf"\b{re.escape(term)}s?\b", content_lower):
                 matched += 1
-                score += min(content_lower.count(term), 4) * 2.0
-            if term in section_lower:
+                score += min(
+                    len(re.findall(rf"\b{re.escape(term)}s?\b", content_lower)), 4
+                ) * 2.0
+            if re.search(rf"\b{re.escape(term)}s?\b", section_lower):
                 score += 5.0
         if filtered_terms:
             score += (matched / len(filtered_terms)) * 6.0
@@ -111,6 +116,16 @@ def _score_chunks(
                 score += 4.0
         if requested_pages and page_num in requested_pages:
             score += 15.0
+        chunk_id = str(ch.get("id") or "")
+        similarity = (vector_similarity_scores or {}).get(chunk_id, 0.0)
+        has_keyword_match = any(
+            re.search(rf"\b{re.escape(term)}s?\b", content_lower)
+            or re.search(rf"\b{re.escape(term)}s?\b", section_lower)
+            for term in filtered_terms
+        )
+        page_match = bool(requested_pages and page_num in requested_pages)
+        if not has_keyword_match and not page_match and similarity < 0.75:
+            continue
         scored.append((score, ch.get("chunk_index", 0), ch))
 
     if vector_similarity_scores:

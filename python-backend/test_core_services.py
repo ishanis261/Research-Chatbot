@@ -13,6 +13,7 @@ import fitz  # PyMuPDF
 from services.academic_discovery import AcademicDiscoveryService
 from services.pdf_parser import AcademicPDFParser
 from services.gemini_researcher import GeminiResearcherService
+from services.supabase_store import _score_chunks
 
 
 async def test_doi_verification():
@@ -84,6 +85,43 @@ def test_pdf_parsing():
     print(f"PASS: PDF parsed {parsed['total_pages']} pages into {parsed['chunks_count']} traceable chunks.")
     for c in parsed["chunks"]:
         print(f"   * Chunk {c['chunk_index']} [Page {c['page_number']}, Section: {c['section_name']}] -> {c['content'][:60]}...")
+
+
+def test_pdf_context_drops_chunks_below_keyword_and_similarity_thresholds():
+    chunks = [
+        {
+            "id": "relevant-chunk",
+            "chunk_index": 0,
+            "page_number": 1,
+            "section_name": "Results",
+            "content": "Transformer attention improved retrieval accuracy.",
+        },
+        {
+            "id": "weak-vector-chunk",
+            "chunk_index": 1,
+            "page_number": 2,
+            "section_name": "Methods",
+            "content": "An unrelated calibration procedure.",
+        },
+        {
+            "id": "unmatched-keyword-chunk",
+            "chunk_index": 2,
+            "page_number": 3,
+            "section_name": "Appendix",
+            "content": "A discussion of agricultural irrigation schedules.",
+        },
+    ]
+
+    selected = _score_chunks(
+        chunks,
+        "transformer attention",
+        vector_similarity_scores={
+            "relevant-chunk": 0.91,
+            "weak-vector-chunk": 0.71,
+        },
+    )
+
+    assert [chunk["id"] for chunk in selected] == ["relevant-chunk"]
 
 
 async def test_safety_and_disclaimers():
