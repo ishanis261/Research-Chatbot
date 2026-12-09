@@ -14,8 +14,9 @@ export const Card: React.FC<CardProps> = ({
   return (
     <div
       className={cn(
-        'bg-surface border border-border rounded-xl shadow-subtle',
-        interactive && 'transition-colors duration-150 hover:border-border-strong',
+        'glass-panel animate-fade-in rounded-xl',
+        interactive &&
+          'transition-all duration-200 hover:-translate-y-0.5 hover:border-accent/40 hover:shadow-popover',
         className
       )}
       {...props}

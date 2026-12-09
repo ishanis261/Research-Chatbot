@@ -14,7 +14,7 @@ export const ClinicalDisclaimerBanner: React.FC<ClinicalDisclaimerBannerProps> =
     >
       <div className="flex items-start gap-2.5">
         <ShieldAlert className="w-4 h-4 text-status-warning shrink-0 mt-0.5" />
-        <p className="text-xs leading-relaxed text-amber-900">
+        <p className="text-xs leading-relaxed text-ink-secondary">
           <span className="font-semibold">Academic &amp; Literature Scope Notice: </span>
           ResearchMind AI synthesizes published scientific literature for scholarly evaluation and educational review only. Its outputs <strong>must not</strong> be used as clinical diagnostic judgments, medical treatment protocols, or direct healthcare decisions.
         </p>

@@ -8,7 +8,7 @@ export interface ButtonProps extends React.ButtonHTMLAttributes<HTMLButtonElemen
 
 const VARIANT_CLASSES: Record<NonNullable<ButtonProps['variant']>, string> = {
   primary:
-    'bg-accent text-white hover:bg-accent-hover border border-transparent shadow-subtle',
+    'bg-gradient-to-r from-accent to-accent-secondary text-white hover:brightness-110 border border-white/10 shadow-subtle',
   secondary:
     'bg-surface-muted text-ink-primary hover:bg-border border border-border',
   outline:
@@ -16,7 +16,7 @@ const VARIANT_CLASSES: Record<NonNullable<ButtonProps['variant']>, string> = {
   ghost:
     'bg-transparent text-ink-secondary hover:text-ink-primary hover:bg-surface-muted border border-transparent',
   danger:
-    'bg-status-errorBg text-status-error hover:bg-red-100 border border-status-errorBorder',
+    'bg-status-errorBg text-status-error hover:brightness-125 border border-status-errorBorder',
 };
 
 const SIZE_CLASSES: Record<NonNullable<ButtonProps['size']>, string> = {
@@ -36,7 +36,7 @@ export const Button: React.FC<ButtonProps> = ({
   return (
     <button
       className={cn(
-        'inline-flex items-center justify-center font-medium transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40 disabled:opacity-50 disabled:pointer-events-none select-none',
+        'inline-flex items-center justify-center font-medium transition-all duration-200 hover:-translate-y-px focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40 disabled:opacity-50 disabled:pointer-events-none disabled:hover:translate-y-0 select-none',
         VARIANT_CLASSES[variant],
         SIZE_CLASSES[size],
         className

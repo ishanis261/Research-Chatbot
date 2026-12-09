@@ -147,7 +147,7 @@ export default function RegisterPage() {
 
         <Card className="p-6 space-y-4">
           {!isConfigured && (
-            <div className="p-3 rounded-lg border border-amber-300 bg-amber-50 text-[11px] text-amber-900 space-y-1">
+            <div className="p-3 rounded-lg border border-status-warningBorder bg-status-warningBg text-[11px] text-status-warning space-y-1">
               <p className="font-semibold">Supabase Configuration Required</p>
               <p>
                 Add <code>NEXT_PUBLIC_SUPABASE_URL</code> and{' '}

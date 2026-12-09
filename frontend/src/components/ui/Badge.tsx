@@ -10,7 +10,7 @@ const VARIANT_CLASSES: Record<NonNullable<BadgeProps['variant']>, string> = {
   neutral: 'bg-surface-muted text-ink-secondary border-border',
   accent: 'bg-accent-soft text-accent border-accent-border',
   success: 'bg-status-successBg text-status-success border-status-successBorder',
-  warning: 'bg-status-warningBg text-amber-700 border-status-warningBorder',
+  warning: 'bg-status-warningBg text-status-warning border-status-warningBorder',
   error: 'bg-status-errorBg text-status-error border-status-errorBorder',
 };
 

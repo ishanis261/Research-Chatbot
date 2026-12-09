@@ -105,7 +105,7 @@ export const PaperCard: React.FC<PaperCardProps> = ({
           )}
 
           {paper.is_peer_reviewed === false && (
-            <span className="inline-flex items-center gap-1 text-[11px] font-medium text-amber-700 bg-status-warningBg border border-status-warningBorder px-2 py-0.5 rounded-md">
+            <span className="inline-flex items-center gap-1 text-[11px] font-medium text-status-warning bg-status-warningBg border border-status-warningBorder px-2 py-0.5 rounded-md">
               <AlertTriangle className="w-3 h-3 text-status-warning" />
               Preprint
             </span>

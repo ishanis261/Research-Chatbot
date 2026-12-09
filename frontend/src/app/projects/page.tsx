@@ -279,7 +279,7 @@ function ProjectsContent() {
                     <button
                       type="button"
                       onClick={(e) => handleCopyShareLink(activeWorkspace, e)}
-                      className="inline-flex items-center gap-1 text-[11px] font-medium text-accent bg-accent-soft hover:bg-indigo-100 border border-accent-border px-2.5 py-0.5 rounded-md transition-colors"
+                      className="inline-flex items-center gap-1 text-[11px] font-medium text-accent bg-accent-soft hover:bg-accent-border/50 border border-accent-border px-2.5 py-0.5 rounded-md transition-colors"
                     >
                       {copiedLink === activeWorkspace.id ? (
                         <>

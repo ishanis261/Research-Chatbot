@@ -328,7 +328,7 @@ export default function UploadPage() {
             <AlertCircle className="w-4 h-4 text-status-error shrink-0 mt-0.5" />
             <div>
               <p className="font-semibold text-status-error">Document Action Failed</p>
-              <p className="text-[11px] text-red-800 mt-0.5">{errorMessage}</p>
+              <p className="text-[11px] text-status-error mt-0.5">{errorMessage}</p>
             </div>
           </div>
           <div className="flex items-center gap-1.5 shrink-0">
@@ -339,7 +339,7 @@ export default function UploadPage() {
             <button
               type="button"
               onClick={() => setErrorMessage(null)}
-              className="p-1 rounded text-red-700 hover:bg-red-100"
+              className="p-1 rounded text-status-error hover:bg-status-errorBg"
               aria-label="Dismiss error"
             >
               <X className="w-3.5 h-3.5" />

@@ -386,8 +386,8 @@ function DiscoverContent() {
             <AlertCircle className="w-4 h-4 text-status-error shrink-0 mt-0.5" />
             <div>
               <p className="font-semibold text-status-error">Scholarly Search Error</p>
-              <p className="text-[11px] text-red-800 mt-0.5">{errorMessage}</p>
-              <p className="text-[10px] text-red-700 font-mono mt-1">
+              <p className="text-[11px] text-status-error mt-0.5">{errorMessage}</p>
+              <p className="text-[10px] text-status-error/80 font-mono mt-1">
                 Endpoint: {API_BASE_URL}/api/research/search
               </p>
             </div>
@@ -405,7 +405,7 @@ function DiscoverContent() {
 
       {/* Partial Source Error Notice (if any individual provider errored) */}
       {hasSearched && !isLoading && Object.keys(sourceErrors).length > 0 && (
-        <div className="p-3 rounded-lg border border-status-warningBorder bg-status-warningBg text-xs text-amber-900">
+        <div className="p-3 rounded-lg border border-status-warningBorder bg-status-warningBg text-xs text-status-warning">
           Some providers returned partial errors:{' '}
           {Object.entries(sourceErrors)
             .map(([src, msg]) => `${src} (${msg})`)

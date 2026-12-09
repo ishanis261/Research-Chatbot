@@ -435,11 +435,13 @@ function normalizeChatResponse(raw: Record<string, unknown>): ChatQueryResponse 
 }
 
 export async function sendChatQuery(
-  payload: ChatQueryPayload
+  payload: ChatQueryPayload,
+  signal?: AbortSignal
 ): Promise<ChatQueryResponse> {
   const raw = await apiFetch<Record<string, unknown>>('/api/research/chat', {
     method: 'POST',
     timeoutMs: CHAT_API_TIMEOUT_MS,
+    signal,
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
       message: payload.message,
@@ -459,7 +461,8 @@ export async function sendChatQuery(
 
 export async function streamChatQuery(
   payload: ChatQueryPayload,
-  callbacks: ChatStreamCallbacks
+  callbacks: ChatStreamCallbacks,
+  signal?: AbortSignal
 ): Promise<ChatStreamResult> {
   const url = `${API_BASE_URL}/api/research/chat/stream`;
   const token = await getAccessToken();
@@ -471,6 +474,11 @@ export async function streamChatQuery(
 
   const controller = new AbortController();
   let timedOut = false;
+  const onExternalAbort = () => controller.abort();
+  if (signal) {
+    if (signal.aborted) controller.abort();
+    else signal.addEventListener('abort', onExternalAbort, { once: true });
+  }
   const timer = setTimeout(() => {
     timedOut = true;
     controller.abort();
@@ -586,6 +594,7 @@ export async function streamChatQuery(
     }
     return result;
   } catch (error) {
+    if (signal?.aborted) throw error;
     if (error instanceof ApiError) throw error;
     if (timedOut) {
       throw new ApiError(
@@ -598,6 +607,7 @@ export async function streamChatQuery(
     throw new ApiError(`Unable to read ResearchMind chat stream: ${detail}`, 0, url);
   } finally {
     clearTimeout(timer);
+    signal?.removeEventListener('abort', onExternalAbort);
   }
 }
 
